@@ -1,0 +1,6 @@
+{
+  "name": "Radio Web Quotes",
+  "description": "Web quote sampler for Internet Archive, NASA, Wikimedia, LibriVox, and live Talk radio with 8 cue points, Web Audio FX, and FM-1 accompaniment.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
