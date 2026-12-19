@@ -9,9 +9,9 @@ interface RingKnobProps {
   step?: number;
 }
 
-const CX = 34;
-const CY = 32;
-const R = 24;
+const CX = 48;
+const CY = 44;
+const R = 34;
 
 function polarPt(rad: number, u: number): [number, number] {
   const angleRad = ((-135 + u * 270) * Math.PI) / 180;
@@ -37,7 +37,7 @@ export const RingKnob: React.FC<RingKnobProps> = ({
 }) => {
   const dragRef = useRef<{ startY: number; startNorm: number } | null>(null);
   const clamped = Math.max(0, Math.min(1, norm));
-  const [px, py] = polarPt(R - 7, clamped);
+  const [px, py] = polarPt(R - 9, clamped);
 
   return (
     <div
@@ -85,13 +85,13 @@ export const RingKnob: React.FC<RingKnobProps> = ({
         disabled ? 'opacity-45 cursor-not-allowed' : ''
       }`}
     >
-      <svg width="68" height="62" viewBox="0 0 68 62" className="overflow-visible">
+      <svg width="96" height="88" viewBox="0 0 96 88" className="overflow-visible">
         {/* Track base arc */}
         <path
           d={buildArcPath(0, 1)}
           fill="none"
           stroke="var(--track)"
-          strokeWidth={3}
+          strokeWidth={4}
           strokeLinecap="round"
         />
         {/* Active orange value arc */}
@@ -100,7 +100,7 @@ export const RingKnob: React.FC<RingKnobProps> = ({
             d={buildArcPath(0, clamped)}
             fill="none"
             stroke="var(--accent)"
-            strokeWidth={4.2}
+            strokeWidth={5.5}
             strokeLinecap="round"
           />
         )}
@@ -111,16 +111,16 @@ export const RingKnob: React.FC<RingKnobProps> = ({
           x2={px}
           y2={py}
           stroke="var(--text)"
-          strokeWidth={3.2}
+          strokeWidth={4}
           strokeLinecap="round"
         />
-        <circle cx={CX} cy={CY} r={2} fill="var(--text)" />
+        <circle cx={CX} cy={CY} r={2.5} fill="var(--text)" />
       </svg>
 
-      <div className="text-[13px] font-bold font-mono-num text-[var(--text)] leading-tight text-center truncate max-w-full">
+      <div className="text-base font-bold font-mono-num text-[var(--text)] leading-tight text-center truncate max-w-full mt-0.5">
         {valueLabel}
       </div>
-      <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--dim)] leading-tight mt-0.5 text-center truncate max-w-full">
+      <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--dim)] leading-tight mt-0.5 text-center truncate max-w-full">
         {label}
       </div>
     </div>

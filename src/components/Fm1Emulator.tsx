@@ -1,5 +1,14 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Power, Radio, RotateCcw, Sliders, Volume2, VolumeX, Zap } from 'lucide-react';
+import { BookOpen, Link2, Maximize2, Minimize2, Power, Radio, RotateCcw, Sliders, Volume2, VolumeX, Zap } from 'lucide-react';
+import {
+  getLinkBeatState,
+  type LinkSharedProps,
+} from '../utils/abletonLink';
+import {
+  createDefaultSl2Params,
+  type Sl2Params,
+} from '../utils/sl2Slicer';
+import { Sl2SlicerPanel } from './Sl2SlicerPanel';
 
 const BTN = {
   FX: 0,
@@ -71,7 +80,7 @@ export interface Fm1EmulatorHandle {
   isOn: boolean;
 }
 
-interface Fm1EmulatorProps {
+interface Fm1EmulatorProps extends Partial<LinkSharedProps> {
   onStatusChange?: (isOn: boolean) => void;
   audioContext: AudioContext | null;
   ensureAudioContext: () => Promise<AudioContext>;
@@ -217,8 +226,53 @@ function renderThemeScreenFrame(
 const ROW1: ButtonLabel[] = ['FX', 'SEL', 'ENV', 'LFO', 'EDIT', 'GLO'];
 const ROW2: ButtonLabel[] = ['HOME', 'SAVE', 'ARP', 'SEQ', 'PLAY', 'REC'];
 
+const BUTTON_MANUAL: Record<ButtonLabel, { role: string; desc: string }> = {
+  FX: { role: 'Punch FX Shift', desc: 'Hold + White Keys 1–16 trigger live Punch-In DSP FX' },
+  SEL: { role: 'Select / Page', desc: 'Cycle station bank or parameter focus' },
+  ENV: { role: 'Envelope', desc: 'Amp/Mod envelope page on FM-1' },
+  LFO: { role: 'LFO Mod', desc: 'LFO shape & depth page' },
+  EDIT: { role: 'Patch Edit', desc: 'Enter operator / track edit view' },
+  GLO: { role: 'Global', desc: 'Device tuning, Link & output settings' },
+  HOME: { role: 'Radio Home', desc: 'Return to main radio tuner screen' },
+  SAVE: { role: 'Save Slot', desc: 'Store preset / station bookmark to flash' },
+  ARP: { role: 'Arpeggiator', desc: 'Toggle pattern arpeggiator' },
+  SEQ: { role: 'Sequencer', desc: 'Open step sequencer view' },
+  PLAY: { role: 'Play / Stop', desc: 'Start or stop transport / radio stream' },
+  REC: { role: 'Record / Arm', desc: 'Arm loop capture / overdub' },
+  'OCT-': { role: 'Octave -', desc: 'Shift keyboard range down one octave' },
+  'OCT+': { role: 'Octave +', desc: 'Shift keyboard range up one octave' },
+};
+
+const KNOB_MANUAL = [
+  { id: 'MASTER', role: 'Master Gain', desc: 'Main stereo hardware output volume', leftPct: 9.8, topPct: 15.3 },
+  { id: 'SELECT', role: 'Browser / Value', desc: 'Scroll radio stations or menu items', leftPct: 20.4, topPct: 15.3 },
+  { id: 'PRESETS', role: 'Preset Dial', desc: 'Jump between factory & saved patches', leftPct: 9.8, topPct: 31.9 },
+  { id: 'ALGORITHM', role: 'FM Algo', desc: 'Select FM routing algorithm', leftPct: 20.4, topPct: 31.9 },
+  { id: 'KNOB1', role: 'Param 1', desc: 'Context page parameter 1', leftPct: 61.8, topPct: 15.3 },
+  { id: 'KNOB2', role: 'Param 2', desc: 'Context page parameter 2', leftPct: 72.0, topPct: 15.3 },
+  { id: 'KNOB3', role: 'Param 3', desc: 'Context page parameter 3', leftPct: 82.2, topPct: 15.3 },
+  { id: 'KNOB4', role: 'Param 4', desc: 'Context page parameter 4', leftPct: 92.4, topPct: 15.3 },
+] as const;
+
+type DelaySyncMode = 'free' | '1/4' | '1/8D' | '1/8';
+
 export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>(
-  ({ onStatusChange, ensureAudioContext, themeLight = true }, ref) => {
+  (
+    {
+      onStatusChange,
+      ensureAudioContext,
+      themeLight = true,
+      linkEnabled = true,
+      linkBpm = 120,
+      linkBeatEpoch = 0,
+      linkPeerCount = 1,
+      onToggleLink,
+      onLinkBpmChange,
+      onLinkTap,
+      onLinkResync,
+    },
+    ref
+  ) => {
     const svgRef = useRef<SVGSVGElement | null>(null);
     const screenRef = useRef<HTMLCanvasElement | null>(null);
     const zoomScreenRef = useRef<HTMLCanvasElement | null>(null);
@@ -237,11 +291,40 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
     // Key Aftertouch -> Delay Send & Feedback states
     const [aftertouchEnabled, setAftertouchEnabled] = useState(true);
     const [delaySendButtonHeld, setDelaySendButtonHeld] = useState(false);
+    const [delaySyncMode, setDelaySyncMode] = useState<DelaySyncMode>('free');
     const [delayTimeMs, setDelayTimeMs] = useState(310);
     const [baseDelayFeedback, setBaseDelayFeedback] = useState(0.28);
+    const [delayWetMix, setDelayWetMix] = useState(0.85);
     const [livePressure, setLivePressure] = useState(0);
     const [liveDelaySend, setLiveDelaySend] = useState(0);
     const [liveDelayFeedback, setLiveDelayFeedback] = useState(0.28);
+
+    // Ableton Link & BPM-synced Vocal Gate FX
+    const [localBpm, setLocalBpm] = useState(120);
+    const [sl2Params, setSl2Params] = useState<Sl2Params>(() => createDefaultSl2Params('single-2'));
+    const [sl2ActiveStep, setSl2ActiveStep] = useState(-1);
+    const [linkBeatIdx, setLinkBeatIdx] = useState(0);
+
+    const effectiveBpm = linkEnabled ? linkBpm : localBpm;
+    const setEffectiveBpm = (next: number) => {
+      const clamped = Math.max(50, Math.min(220, Math.round(next)));
+      if (linkEnabled && onLinkBpmChange) onLinkBpmChange(clamped);
+      else setLocalBpm(clamped);
+    };
+
+    const effectiveDelayTimeMs =
+      delaySyncMode === 'free'
+        ? delayTimeMs
+        : Math.max(
+            80,
+            Math.min(
+              1400,
+              Math.round(
+                (60000 / effectiveBpm) *
+                  (delaySyncMode === '1/4' ? 1 : delaySyncMode === '1/8D' ? 0.75 : 0.5)
+              )
+            )
+          );
 
     const [statusText, setStatusText] = useState('OFF · Switch on M-VAVE FM-1 companion');
     const [streamLabel, setStreamLabel] = useState('Default station');
@@ -249,10 +332,17 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
     const [cpuLoad, setCpuLoad] = useState<number | null>(null);
     const [saidText, setSaidText] = useState('');
     const [resetArmed, setResetArmed] = useState(false);
+    const [manualOverlayOn, setManualOverlayOn] = useState(false);
+    const [chunksIn, setChunksIn] = useState(0);
+    const [outLevelPct, setOutLevelPct] = useState(0);
 
     const nodeRef = useRef<AudioWorkletNode | null>(null);
     const punchFxNodeRef = useRef<AudioWorkletNode | null>(null);
+    const sl2NodeRef = useRef<AudioWorkletNode | null>(null);
+    const preampRef = useRef<GainNode | null>(null);
     const gainRef = useRef<GainNode | null>(null);
+    const analyserRef = useRef<AnalyserNode | null>(null);
+    const outLevelPeakRef = useRef(0);
     const delayNodesRef = useRef<{
       delay: DelayNode;
       send: GainNode;
@@ -264,6 +354,9 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
     const overrideStreamRef = useRef<{ url: string; label: string } | null>(null);
     const currentGenerationRef = useRef<number>(-1);
     const currentWasmUrlRef = useRef<string | null>(null);
+    const chunksInRef = useRef(0);
+    const bootFallbackUsedRef = useRef(false);
+    const externalTunedRef = useRef(false);
 
     // Mutable refs accessed synchronously inside DOM listeners
     const shortcutsRef = useRef(true);
@@ -278,7 +371,12 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
     delaySendBtnRef.current = delaySendButtonHeld;
     const baseDelayFbRef = useRef(0.28);
     baseDelayFbRef.current = baseDelayFeedback;
+    const effectiveBpmRef = useRef(120);
+    effectiveBpmRef.current = effectiveBpm;
+    const sl2ParamsRef = useRef<Sl2Params>(sl2Params);
+    sl2ParamsRef.current = sl2Params;
     const lastFbRef = useRef<Uint16Array | null>(null);
+    const lastEpochRef = useRef<number>(linkBeatEpoch);
 
     const panelApiRef = useRef<{
       syncLights: (btnBits: number, keyBits: number) => void;
@@ -287,12 +385,73 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       setExternalFxMask: (mask: number) => void;
     } | null>(null);
 
-    // Push live Punch-In FX bitmask to AudioWorklet
+    // Push live Punch-In FX bitmask to Punch FX worklet (legacy gate off; SL-2 Slicer handles gating)
     const pushFxMaskToWorklet = (mask: number) => {
       activeFxMaskRef.current = mask;
       setActiveFxMask(mask);
-      punchFxNodeRef.current?.port.postMessage({ type: 'fx', mask, bpm: 120 });
+      punchFxNodeRef.current?.port.postMessage({
+        type: 'fx',
+        mask,
+        bpm: effectiveBpmRef.current,
+        gateMode: 'off',
+        gateMix: 0,
+      });
     };
+
+    // Keep Punch FX BPM & SL-2 Slicer AudioWorklet synced with Ableton Link
+    useEffect(() => {
+      const epochChanged = lastEpochRef.current !== linkBeatEpoch;
+      lastEpochRef.current = linkBeatEpoch;
+      punchFxNodeRef.current?.port.postMessage({
+        type: 'fx',
+        mask: activeFxMaskRef.current,
+        bpm: effectiveBpm,
+        gateMode: 'off',
+        gateMix: 0,
+        beatReset: epochChanged,
+      });
+      sl2NodeRef.current?.port.postMessage({
+        ...sl2Params,
+        type: 'sl2',
+        bpm: effectiveBpm,
+        beatReset: epochChanged,
+      });
+      if (!sl2Params.enabled) {
+        setSl2ActiveStep(-1);
+      }
+    }, [effectiveBpm, sl2Params, linkBeatEpoch, isOn]);
+
+    // Ableton Link 4/4 Quantum Beat LED ticker
+    useEffect(() => {
+      const id = window.setInterval(() => {
+        const { beatIndex } = getLinkBeatState(effectiveBpm, linkBeatEpoch || 0);
+        setLinkBeatIdx((prev) => (prev === beatIndex ? prev : beatIndex));
+      }, 32);
+      return () => clearInterval(id);
+    }, [effectiveBpm, linkBeatEpoch]);
+
+    // Live Output Level Telemetry while FM-1 is active
+    useEffect(() => {
+      if (!isOn) {
+        setOutLevelPct(0);
+        return;
+      }
+      const id = window.setInterval(() => {
+        const an = analyserRef.current;
+        if (!an) return;
+        const buf = new Float32Array(an.fftSize);
+        an.getFloatTimeDomainData(buf);
+        let peak = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const a = Math.abs(buf[i]);
+          if (a > peak) peak = a;
+        }
+        outLevelPeakRef.current = peak;
+        const pct = Math.min(100, Math.round(peak * 140));
+        setOutLevelPct(pct);
+      }, 90);
+      return () => clearInterval(id);
+    }, [isOn]);
 
     // Push live Key Pressure -> Delay Send & Feedback to Web Audio Delay
     const applyAftertouchDelay = (pressure: number, keysDownCount: number) => {
@@ -318,17 +477,18 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       }
     };
 
-    // Sync delayTimeMs & baseDelayFeedback when changed via sliders
+    // Sync effectiveDelayTimeMs, delayWetMix & baseDelayFeedback when changed via sliders or BPM sync
     useEffect(() => {
       const dn = delayNodesRef.current;
       if (!dn) return;
       const now = dn.delay.context.currentTime;
-      dn.delay.delayTime.setTargetAtTime(delayTimeMs / 1000, now, 0.03);
+      dn.delay.delayTime.setTargetAtTime(effectiveDelayTimeMs / 1000, now, 0.03);
+      dn.wet.gain.setTargetAtTime(delayWetMix, now, 0.02);
       if (livePressure === 0) {
         dn.feedback.gain.setTargetAtTime(baseDelayFeedback, now, 0.02);
         setLiveDelayFeedback(baseDelayFeedback);
       }
-    }, [delayTimeMs, baseDelayFeedback, livePressure]);
+    }, [effectiveDelayTimeMs, baseDelayFeedback, delayWetMix, livePressure]);
 
     useEffect(() => {
       const dn = delayNodesRef.current;
@@ -357,10 +517,29 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       activeStreamRef.current = undefined;
     };
 
-    const startStreamForGeneration = async (generation: number, rawUrl: string) => {
+    const loadDemoAudio = (label?: string) => {
+      if (!nodeRef.current) return;
+      void ensureAudioContext().catch(() => {});
+      cancelActiveStream();
+      bootFallbackUsedRef.current = true;
+      currentWasmUrlRef.current = null;
+      chunksInRef.current = 0;
+      setChunksIn(0);
+      setAlertText('');
+      setStreamLabel(label || 'Built-in Demo Channel');
+      nodeRef.current.port.postMessage({ type: 'app', op: 'demo' });
+    };
+
+    const startStreamForGeneration = async (
+      generation: number,
+      rawUrl: string,
+      isExternalOverride = false
+    ) => {
       cancelActiveStream();
       if (!rawUrl || !nodeRef.current) return;
       setAlertText('');
+      chunksInRef.current = 0;
+      setChunksIn(0);
 
       const stream: ActiveStream = {
         generation,
@@ -377,6 +556,24 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
           );
         }
       };
+
+      const canAutoFallback =
+        !isExternalOverride &&
+        !externalTunedRef.current &&
+        !bootFallbackUsedRef.current &&
+        generation <= 1;
+
+      const bootWatchdog = canAutoFallback
+        ? window.setTimeout(() => {
+            if (
+              activeStreamRef.current === stream &&
+              !stream.cancelled &&
+              chunksInRef.current === 0
+            ) {
+              loadDemoAudio('Built-in Demo Channel (Default stream slow)');
+            }
+          }, 5500)
+        : null;
 
       try {
         const fetchTarget = rawUrl.startsWith('/')
@@ -396,14 +593,24 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
         }
 
         if (response.status === 415) {
+          if (bootWatchdog) clearTimeout(bootWatchdog);
           stream.abort.abort();
           sendToWorklet('end', { status: 2 });
-          setAlertText('Unsupported audio stream format.');
+          if (canAutoFallback) {
+            loadDemoAudio('Built-in Demo Channel');
+          } else {
+            setAlertText('Unsupported audio stream format.');
+          }
           return;
         }
         if (!response.ok || !response.body) {
+          if (bootWatchdog) clearTimeout(bootWatchdog);
           sendToWorklet('end', { status: 1 });
-          setAlertText(`Stream unavailable (HTTP ${response.status}).`);
+          if (canAutoFallback) {
+            loadDemoAudio('Built-in Demo Channel');
+          } else {
+            setAlertText(`Stream unavailable (HTTP ${response.status}).`);
+          }
           return;
         }
 
@@ -411,19 +618,30 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
         for (;;) {
           const { done, value } = await reader.read();
           if (done || stream.cancelled) break;
+          if (bootWatchdog) clearTimeout(bootWatchdog);
           for (let offset = 0; offset < value.length && !stream.cancelled; offset += 4096) {
             const bytes = value.slice(offset, offset + 4096);
+            chunksInRef.current += 1;
+            if (chunksInRef.current <= 3 || chunksInRef.current % 8 === 0) {
+              setChunksIn(chunksInRef.current);
+            }
             await new Promise<void>((resolve) => {
               stream.next = resolve;
               sendToWorklet('chunk', { bytes }, [bytes.buffer]);
             });
           }
         }
+        if (bootWatchdog) clearTimeout(bootWatchdog);
         sendToWorklet('end', { status: 0 });
       } catch {
+        if (bootWatchdog) clearTimeout(bootWatchdog);
         if (stream.cancelled) return;
         sendToWorklet('end', { status: 1 });
-        setAlertText('Could not reach stream. Try another station or quote.');
+        if (canAutoFallback) {
+          loadDemoAudio('Built-in Demo Channel (Offline fallback)');
+        } else {
+          setAlertText('Could not reach stream. Try another station or quote.');
+        }
       }
     };
 
@@ -657,7 +875,7 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       const gBlack = makeGroup('Black keys');
       const gWhite = makeGroup('White keys');
 
-      let master = 2800;
+      let master = 3600;
       const masterPct = () => Math.round((master * 100) / 4096);
       for (const k of Object.values(knobs)) {
         if (k.role === 'master') {
@@ -702,7 +920,6 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       const fxHeldBy = new Map<string, number>(); // pointerId -> white key index (0..15)
       const keyPressureById = new Map<string, { downY: number; pressure: number }>();
       const downAt = new Map<string, number>();
-      let fxDownAt = 0;
       let fxUsedForPunch = false;
 
       const post = (m: Record<string, unknown>) => {
@@ -721,7 +938,7 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
         let fMask = fxLatchMask;
         for (const wi of fxHeldBy.values()) fMask |= 1 << wi;
         pushFxMaskToWorklet(fMask);
-        keys.forEach((k, i) => {
+        keys.forEach((k) => {
           if (!k || k.whiteIdx === undefined) return;
           const isFxHeld = (fMask & (1 << k.whiteIdx)) !== 0;
           k.g.classList.toggle('fm1-latched', isFxHeld);
@@ -783,7 +1000,6 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
         downAt.set(id, performance.now());
         if (kind === 'btn') {
           if (v === BTN.FX) {
-            fxDownAt = performance.now();
             fxUsedForPunch = false;
           }
           btnHeldBy.set(id, v);
@@ -796,9 +1012,12 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
             syncPunchFx();
           } else {
             keyHeldBy.set(id, v);
-            keyPressureById.set(id, { downY, pressure: initPressure });
+            // Continuous pressure/aftertouch is hardware-equipped on the 16 White Keys only (charlesvestal/fm1-velocity)
+            if (whiteIdx !== undefined) {
+              keyPressureById.set(id, { downY, pressure: initPressure });
+              syncAftertouch();
+            }
             syncKeys();
-            syncAftertouch();
           }
         }
       };
@@ -1148,6 +1367,8 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       if (isOn || starting) return;
       setStarting(true);
       setAlertText('');
+      bootFallbackUsedRef.current = false;
+      externalTunedRef.current = false;
       setStatusText('BOOTING FM-1 TERMINAL FIRMWARE...');
       try {
         const ac = await ensureAudioContext();
@@ -1166,7 +1387,8 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
           ac.audioWorklet
             .addModule('/emu/app_worklet.js')
             .then(() => ac.audioWorklet.addModule('/emu/worklet.js'))
-            .then(() => ac.audioWorklet.addModule('/emu/punch_fx_worklet.js')),
+            .then(() => ac.audioWorklet.addModule('/emu/punch_fx_worklet.js'))
+            .then(() => ac.audioWorklet.addModule('/emu/sl2_slicer_worklet.js')),
         ]);
 
         const node = new AudioWorkletNode(ac, 'fm1', {
@@ -1174,15 +1396,35 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
           numberOfOutputs: 1,
           outputChannelCount: [2],
         });
+        // WASM firmware outputs quiet PCM (~0.005–0.035 peaks), so apply +21.6dB makeup before Punch-In FX & SL-2
+        const preamp = ac.createGain();
+        preamp.gain.value = 12.0;
+
         const punchFxNode = new AudioWorkletNode(ac, 'fm1-punch-fx', {
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [2],
         });
 
-        // Aftertouch Dub Delay Send Network
+        const sl2Node = new AudioWorkletNode(ac, 'sl2-slicer', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        sl2Node.port.onmessage = (e) => {
+          if (e.data?.type === 'step' && typeof e.data.stepIdx === 'number') {
+            setSl2ActiveStep(e.data.stepIdx);
+          }
+        };
+        sl2Node.port.postMessage({
+          ...sl2ParamsRef.current,
+          type: 'sl2',
+          bpm: effectiveBpmRef.current,
+        });
+
+        // Aftertouch Dub Delay Send Network (fed after Punch-In FX + SL-2 Slicer so echoes carry sliced stereo pan)
         const delay = ac.createDelay(1.5);
-        delay.delayTime.value = delayTimeMs / 1000;
+        delay.delayTime.value = effectiveDelayTimeMs / 1000;
         const send = ac.createGain();
         send.gain.value = 0;
         const feedback = ac.createGain();
@@ -1190,41 +1432,63 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
         const softClip = ac.createWaveShaper();
         softClip.curve = makeSoftClipCurve();
         const wet = ac.createGain();
-        wet.gain.value = 0.85;
+        wet.gain.value = delayWetMix;
+
+        const limiter = ac.createDynamicsCompressor();
+        limiter.threshold.value = -6;
+        limiter.knee.value = 6;
+        limiter.ratio.value = 12;
+        limiter.attack.value = 0.002;
+        limiter.release.value = 0.12;
 
         const gain = ac.createGain();
         gain.gain.value = muted ? 0 : 1;
 
-        node.connect(punchFxNode);
-        punchFxNode.connect(gain);
+        const analyser = ac.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.65;
 
-        // Delay send parallel loop fed after Punch FX
-        punchFxNode.connect(send);
+        node.connect(preamp);
+        preamp.connect(punchFxNode);
+        punchFxNode.connect(sl2Node);
+        sl2Node.connect(limiter);
+
+        // Delay send parallel loop fed after SL-2 Slicer
+        sl2Node.connect(send);
         send.connect(delay);
         delay.connect(feedback);
         feedback.connect(softClip);
         softClip.connect(delay);
         delay.connect(wet);
-        wet.connect(gain);
+        wet.connect(limiter);
 
-        gain.connect(ac.destination);
+        limiter.connect(gain);
+        gain.connect(analyser);
+        analyser.connect(ac.destination);
 
         nodeRef.current = node;
+        preampRef.current = preamp;
         punchFxNodeRef.current = punchFxNode;
+        sl2NodeRef.current = sl2Node;
         gainRef.current = gain;
+        analyserRef.current = analyser;
         delayNodesRef.current = { delay, send, feedback, wet };
 
         const ready = new Promise<void>((resolve, reject) => {
+          let bootSettled = false;
           node.addEventListener('processorerror', () => reject(new Error('AudioWorklet failed to start')), {
             once: true,
           });
           node.port.onmessage = (e) => {
             const m = e.data;
             if (m.type === 'ready') {
+              bootSettled = true;
               resolve();
+            } else if (m.type === 'rebooted') {
+              setAlertText('');
             } else if (m.type === 'error') {
               setAlertText(m.message || 'Emulator error');
-              reject(new Error(m.message || 'Emulator error'));
+              if (!bootSettled) reject(new Error(m.message || 'Emulator error'));
             } else if (m.type === 'frame') {
               if (m.fb && drawFbRef.current) drawFbRef.current(m.fb);
               panelApiRef.current?.syncLights(m.buttons || 0, m.keys || 0);
@@ -1242,10 +1506,10 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
                 if (override && m.url) {
                   overrideStreamRef.current = null;
                   setStreamLabel(override.label);
-                  void startStreamForGeneration(m.generation, override.url);
+                  void startStreamForGeneration(m.generation, override.url, true);
                 } else if (m.url) {
                   setStreamLabel(m.url.replace(/^https?:\/\//, '').slice(0, 46));
-                  void startStreamForGeneration(m.generation, m.url);
+                  void startStreamForGeneration(m.generation, m.url, false);
                 } else {
                   cancelActiveStream();
                 }
@@ -1258,7 +1522,7 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
 
         const transfers: Transferable[] = demo ? [wasm, catalog, demo] : [wasm, catalog];
         node.port.postMessage(
-          { type: 'load', wasm, catalog, demo, store: loadStore(), master: 2800 },
+          { type: 'load', wasm, catalog, demo, store: loadStore(), master: 3600 },
           transfers
         );
         await ready;
@@ -1274,6 +1538,18 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
             : `ONLINE · ${ac.sampleRate} Hz`
         );
         onStatusChange?.(true);
+
+        // Safety watchdog: if default boot stream fails to produce audible output within 4.5s, fall back to built-in demo loop
+        window.setTimeout(() => {
+          if (
+            nodeRef.current === node &&
+            !externalTunedRef.current &&
+            !bootFallbackUsedRef.current &&
+            outLevelPeakRef.current < 0.012
+          ) {
+            loadDemoAudio('Built-in Demo Loop (Auto-switched for audio)');
+          }
+        }, 4500);
       } catch (err) {
         setAlertText(err instanceof Error ? err.message : 'Could not start FM-1 emulator.');
         setStatusText('OFFLINE');
@@ -1285,12 +1561,18 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
 
     const tuneExternalStream = (streamUrl: string, label: string) => {
       if (!isOn || !nodeRef.current) return;
+      void ensureAudioContext().catch(() => {});
+      externalTunedRef.current = true;
       if (currentGenerationRef.current >= 0 && currentWasmUrlRef.current) {
         setStreamLabel(label);
-        void startStreamForGeneration(currentGenerationRef.current, streamUrl);
+        void startStreamForGeneration(currentGenerationRef.current, streamUrl, true);
       } else {
+        cancelActiveStream();
         overrideStreamRef.current = { url: streamUrl, label };
-        panelApiRef.current?.pulseButtons([BTN.HOME, BTN.PLAY], 65);
+        setStreamLabel(label);
+        chunksInRef.current = 0;
+        setChunksIn(0);
+        nodeRef.current.port.postMessage({ type: 'reboot_radio' });
       }
     };
 
@@ -1304,14 +1586,6 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
       const next = !muted;
       setMuted(next);
       if (gainRef.current) gainRef.current.gain.value = next ? 0 : 1;
-    };
-
-    const loadDemoAudio = () => {
-      if (!nodeRef.current) return;
-      cancelActiveStream();
-      setAlertText('');
-      setStreamLabel('Built-in Demo Channel');
-      nodeRef.current.port.postMessage({ type: 'app', op: 'demo' });
     };
 
     const handleFactoryReset = () => {
@@ -1340,9 +1614,16 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
             <h2 className="font-display text-xl font-bold tracking-tight text-[var(--text)]">
               FM-1 Hardware &amp; Punch-In FX Unit
             </h2>
-            <p className="text-xs font-mono-num text-[var(--dim)] mt-0.5">
-              {statusText}
-              {isOn && streamLabel ? ` · INPUT: ${streamLabel}` : ''}
+            <p className="text-xs font-mono-num text-[var(--dim)] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>
+                {statusText}
+                {isOn && streamLabel ? ` · INPUT: ${streamLabel}` : ''}
+              </span>
+              {isOn && (
+                <span className="text-[var(--accent)] font-bold">
+                  {chunksIn > 0 ? `IN ${chunksIn} pkts · ` : ''}OUT {outLevelPct}%
+                </span>
+              )}
             </p>
           </div>
 
@@ -1394,7 +1675,7 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
             {isOn && (
               <button
                 type="button"
-                onClick={loadDemoAudio}
+                onClick={() => loadDemoAudio()}
                 className="px-3 py-1.5 text-xs font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
               >
                 Demo Radio
@@ -1429,6 +1710,20 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
               <RotateCcw className="w-3.5 h-3.5" />
               {resetArmed ? 'Confirm Reset' : 'Reset'}
             </button>
+            <button
+              type="button"
+              onClick={() => setManualOverlayOn((v) => !v)}
+              aria-pressed={manualOverlayOn}
+              title="Toggle on-device Key Manual & Aftertouch Reference Overlay"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-[2px] border cursor-pointer whitespace-nowrap ${
+                manualOverlayOn
+                  ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                  : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)]'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              {manualOverlayOn ? 'Manual Overlay: ON' : 'Manual Overlay: OFF'}
+            </button>
           </div>
         </div>
 
@@ -1451,13 +1746,13 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
                 {saidText || (isOn ? `TUNED: ${streamLabel}` : 'SYSTEM OFF — SWITCH ON TO DISPLAY')}
               </div>
               <p className="text-sm text-[var(--dim)] leading-relaxed">
-                Hold <strong className="text-[var(--text)]">FX</strong> (or toggle <strong className="text-[var(--text)]">FX Keys</strong>) and press white keys <strong className="text-[var(--text)]">1–16</strong> for live Stutter, Tape Stop, Reverse, Half Speed, Bitcrush, and Filters. Press any key with <strong className="text-[var(--text)]">Aftertouch → Delay</strong> active and drag down/up to sweep delay feedback.
+                Hold <strong className="text-[var(--text)]">FX</strong> (or toggle <strong className="text-[var(--text)]">FX Keys</strong>) and press white keys <strong className="text-[var(--text)]">1–16</strong> for live Stutter, Tape Stop, Reverse, Half Speed, Bitcrush, and Filters. Press any white key with <strong className="text-[var(--text)]">Aftertouch → Delay</strong> active and drag down/up to sweep delay feedback.
               </p>
             </div>
           </div>
         )}
 
-        {/* Interactive FM-1 SVG & Canvas Panel */}
+        {/* Interactive FM-1 SVG & Canvas Panel with Optional Manual & Aftertouch Overlay */}
         <div className="overflow-x-auto pb-1">
           <div ref={deviceRef} className="fm1-device mx-auto max-w-[1040px]">
             <svg ref={svgRef} viewBox="0 0 1000 640" aria-hidden="true" focusable="false" />
@@ -1469,8 +1764,141 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
               aria-label="FM-1 display"
             />
             <div ref={controlsRef} role="group" aria-label="FM-1 panel" inert={!isOn || undefined} />
+
+            {/* Hardware Manual & Aftertouch Visual Overlay (toggleable ON/OFF, non-blocking pointer-events-none) */}
+            {manualOverlayOn && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-10 overflow-hidden rounded-[12px]"
+              >
+                {/* Knobs */}
+                {KNOB_MANUAL.map((km) => (
+                  <div
+                    key={km.id}
+                    style={{ left: `${km.leftPct}%`, top: `${km.topPct + 3.6}%` }}
+                    className=" -translate-x-1/2 -translate-y-1/2 absolute px-1.5 py-0.5 rounded-[2px] bg-black/85 border border-[var(--accent)] text-[9px] font-mono-num font-bold text-white whitespace-nowrap shadow"
+                  >
+                    {km.role}
+                  </div>
+                ))}
+
+                {/* Octave Buttons */}
+                <div
+                  style={{ left: '6.4%', top: '41.8%', width: '8.2%', height: '5.9%' }}
+                  className="absolute flex items-end justify-center pb-0.5"
+                >
+                  <span className="px-1 py-[1px] rounded-[2px] bg-black/85 text-[8px] font-mono-num font-bold text-neutral-300 border border-white/25 whitespace-nowrap">
+                    OCT- · NO AT
+                  </span>
+                </div>
+                <div
+                  style={{ left: '16.0%', top: '41.8%', width: '8.2%', height: '5.9%' }}
+                  className="absolute flex items-end justify-center pb-0.5"
+                >
+                  <span className="px-1 py-[1px] rounded-[2px] bg-black/85 text-[8px] font-mono-num font-bold text-neutral-300 border border-white/25 whitespace-nowrap">
+                    OCT+ · NO AT
+                  </span>
+                </div>
+
+                {/* ROW1 Panel Buttons (x=584 + i*63, y=174, w=54, h=48 -> %) */}
+                {ROW1.map((lbl, idx) => (
+                  <div
+                    key={lbl}
+                    style={{
+                      left: `${(584 + idx * 63) / 10}%`,
+                      top: `${174 / 6.4}%`,
+                      width: '5.4%',
+                      height: `${48 / 6.4}%`,
+                    }}
+                    className="absolute flex flex-col items-center justify-end p-0.5"
+                  >
+                    <span className="px-1 rounded-[2px] bg-black/90 text-[7px] font-mono-num font-bold text-[var(--accent)] leading-tight whitespace-nowrap">
+                      {BUTTON_MANUAL[lbl].role}
+                    </span>
+                    <span className="text-[6.5px] font-mono-num font-bold text-neutral-300 bg-black/75 px-0.5 rounded-[1px]">
+                      NO AT
+                    </span>
+                  </div>
+                ))}
+
+                {/* ROW2 Panel Buttons (y=236 -> %) */}
+                {ROW2.map((lbl, idx) => (
+                  <div
+                    key={lbl}
+                    style={{
+                      left: `${(584 + idx * 63) / 10}%`,
+                      top: `${236 / 6.4}%`,
+                      width: '5.4%',
+                      height: `${48 / 6.4}%`,
+                    }}
+                    className="absolute flex flex-col items-center justify-end p-0.5"
+                  >
+                    <span className="px-1 rounded-[2px] bg-black/90 text-[7px] font-mono-num font-bold text-[var(--accent)] leading-tight whitespace-nowrap">
+                      {BUTTON_MANUAL[lbl].role}
+                    </span>
+                    <span className="text-[6.5px] font-mono-num font-bold text-neutral-300 bg-black/75 px-0.5 rounded-[1px]">
+                      NO AT
+                    </span>
+                  </div>
+                ))}
+
+                {/* 11 Black Keys — Trigger Only (NO AT) */}
+                {BLACK_AFTER.map((a, k) => {
+                  const pitch = (928 - 24) / 16;
+                  const kw = pitch * 0.78;
+                  const bx = 36 + 12 + (a + 1) * pitch - kw / 2;
+                  const by = 340 + 270 * 0.06;
+                  const bh = 270 * 0.33;
+                  return (
+                    <div
+                      key={`blk-${k}`}
+                      style={{
+                        left: `${bx / 10}%`,
+                        top: `${by / 6.4}%`,
+                        width: `${kw / 10}%`,
+                        height: `${bh / 6.4}%`,
+                      }}
+                      className="absolute flex flex-col items-center justify-center p-0.5"
+                    >
+                      <span className="px-1 py-0.5 rounded-[2px] bg-black/90 border border-white/30 text-[7px] font-mono-num font-bold text-neutral-200 leading-none">
+                        NO AT
+                      </span>
+                    </div>
+                  );
+                })}
+
+                {/* 16 White Keys — Aftertouch Pressure Enabled (AT) + Punch FX label */}
+                {PUNCH_FX_LIST.map((fx, i) => {
+                  const pitch = (928 - 24) / 16;
+                  const kw = pitch * 0.78;
+                  const wx = 36 + 12 + i * pitch + (pitch - kw) / 2;
+                  const wy = 340 + 270 * 0.43;
+                  const wh = 270 * 0.52;
+                  return (
+                    <div
+                      key={`wht-${fx.idx}`}
+                      style={{
+                        left: `${wx / 10}%`,
+                        top: `${wy / 6.4}%`,
+                        width: `${kw / 10}%`,
+                        height: `${wh / 6.4}%`,
+                      }}
+                      className="absolute flex flex-col items-center justify-start pt-1.5 gap-1 px-0.5"
+                    >
+                      <span className="px-1 py-0.5 rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] text-[7.5px] font-mono-num font-bold leading-none shadow">
+                        AT
+                      </span>
+                      <span className="text-[7px] font-mono-num font-bold text-white bg-black/85 px-1 py-0.5 rounded-[2px] text-center leading-tight max-w-full truncate">
+                        {fx.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {!isOn && (
-              <div className="absolute inset-0 grid place-items-center bg-black/45 rounded-[12px] backdrop-blur-[1px]">
+              <div className="absolute inset-0 z-20 grid place-items-center bg-black/45 rounded-[12px] backdrop-blur-[1px]">
                 <button
                   type="button"
                   disabled={starting}
@@ -1485,11 +1913,93 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
           </div>
         </div>
 
+        {/* FM-1 Ableton Link & BPM-Synced Vocal Gate Engine (w0ts/jank Mode Jank) */}
+        <div className="bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] p-3.5 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {onToggleLink && (
+                <button
+                  type="button"
+                  onClick={onToggleLink}
+                  aria-pressed={linkEnabled}
+                  title="Sync FM-1 Gate & Delay tempo with Web Editor"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold rounded-[2px] border cursor-pointer whitespace-nowrap ${
+                    linkEnabled
+                      ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                      : 'bg-[var(--bg)] border-[var(--outline)] text-[var(--dim)]'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  ABLETON LINK {linkEnabled ? 'ON' : 'OFF'}
+                </button>
+              )}
+              <div className="flex items-center gap-1" title="4/4 Ableton Link Quantum Phase">
+                {[0, 1, 2, 3].map((b) => (
+                  <span
+                    key={b}
+                    className={`w-2.5 h-2.5 rounded-full transition-colors ${
+                      linkBeatIdx === b
+                        ? b === 0
+                          ? 'bg-[var(--accent)]'
+                          : 'bg-[var(--text)]'
+                        : 'bg-[var(--track)]'
+                    }`}
+                  />
+                ))}
+              </div>
+              <span className="text-[11px] font-mono-num text-[var(--dim)]">
+                {linkPeerCount} PEER{linkPeerCount === 1 ? '' : 'S'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold font-mono-num text-[var(--accent)]">
+                {effectiveBpm} BPM
+              </span>
+              <input
+                type="range"
+                min={50}
+                max={220}
+                value={effectiveBpm}
+                onChange={(e) => setEffectiveBpm(Number(e.target.value))}
+                className="w-24 sm:w-28 accent-[var(--accent)] cursor-pointer"
+              />
+              {onLinkTap && (
+                <button
+                  type="button"
+                  onClick={onLinkTap}
+                  className="px-2.5 py-1 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
+                >
+                  TAP
+                </button>
+              )}
+              {onLinkResync && (
+                <button
+                  type="button"
+                  onClick={onLinkResync}
+                  title="Reset phase to Beat 1 (CLOCK/RESET)"
+                  className="px-2.5 py-1 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)] cursor-pointer"
+                >
+                  RST
+                </button>
+              )}
+            </div>
+          </div>
+
+          <Sl2SlicerPanel
+            title="FM-1 SL-2 SLICER"
+            params={sl2Params}
+            bpm={effectiveBpm}
+            activeStep={sl2ActiveStep}
+            onChange={setSl2Params}
+          />
+        </div>
+
         {/* Interactive Punch-In FX Bar (16 White Keys) + Aftertouch Delay Control Strip */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] p-3.5">
           {/* Aftertouch -> Delay Performance & Telemetry */}
           <div className="lg:col-span-5 flex flex-col gap-2.5 border-b lg:border-b-0 lg:border-r border-[var(--outline)] pb-3 lg:pb-0 lg:pr-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-bold text-[var(--text)]">
                 Key Aftertouch → Delay Send &amp; Feedback
               </span>
@@ -1511,6 +2021,29 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
               </button>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1 text-[11px] font-mono-num">
+                <span className="text-[var(--dim)] mr-1">SYNC:</span>
+                {(['free', '1/4', '1/8D', '1/8'] as DelaySyncMode[]).map((sm) => (
+                  <button
+                    key={sm}
+                    type="button"
+                    onClick={() => setDelaySyncMode(sm)}
+                    className={`px-2 py-0.5 font-bold rounded-[2px] border cursor-pointer ${
+                      delaySyncMode === sm
+                        ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                        : 'bg-[var(--bg)] border-[var(--outline)] text-[var(--text)]'
+                    }`}
+                  >
+                    {sm.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] font-mono-num text-[var(--accent)] font-bold">
+                {effectiveDelayTimeMs} ms
+              </span>
+            </div>
+
             <div className="grid grid-cols-3 gap-2 text-[11px] font-mono-num">
               <div className="bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] px-2 py-1.5">
                 <div className="text-[var(--dim)]">PRESSURE</div>
@@ -1526,24 +2059,27 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
+            {/* 3 columns: Mix stays strictly on the right side */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <label className="flex flex-col gap-1 text-[var(--dim)]">
                 <span className="flex justify-between font-mono-num">
                   <span>Delay Time</span>
-                  <span className="text-[var(--text)] font-bold">{delayTimeMs} ms</span>
+                  <span className="text-[var(--text)] font-bold">{effectiveDelayTimeMs}ms</span>
                 </span>
                 <input
                   type="range"
                   min={80}
                   max={720}
                   step={10}
-                  value={delayTimeMs}
+                  disabled={delaySyncMode !== 'free'}
+                  value={Math.min(720, effectiveDelayTimeMs)}
                   onChange={(e) => setDelayTimeMs(Number(e.target.value))}
+                  className="disabled:opacity-45"
                 />
               </label>
               <label className="flex flex-col gap-1 text-[var(--dim)]">
                 <span className="flex justify-between font-mono-num">
-                  <span>Idle Feedback</span>
+                  <span>Idle FB</span>
                   <span className="text-[var(--text)] font-bold">{Math.round(baseDelayFeedback * 100)}%</span>
                 </span>
                 <input
@@ -1555,9 +2091,23 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
                   onChange={(e) => setBaseDelayFeedback(Number(e.target.value))}
                 />
               </label>
+              <label className="flex flex-col gap-1 text-[var(--dim)]">
+                <span className="flex justify-between font-mono-num">
+                  <span>Delay Mix</span>
+                  <span className="text-[var(--text)] font-bold">{Math.round(delayWetMix * 100)}%</span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={delayWetMix}
+                  onChange={(e) => setDelayWetMix(Number(e.target.value))}
+                />
+              </label>
             </div>
             <p className="text-[11px] text-[var(--dim)]">
-              Press any key on the keyboard to feed the delay; press harder or drag down/up while holding to vary feedback (14%–92%).
+              Press any white key (1–16) to feed the delay; press harder or drag down/up while holding to sweep feedback (14%–92%).
             </p>
           </div>
 
@@ -1614,6 +2164,78 @@ export const Fm1Emulator = React.forwardRef<Fm1EmulatorHandle, Fm1EmulatorProps>
             </div>
           </div>
         </div>
+
+        {/* Toggleable FM-1 Key-by-Key Manual & Aftertouch Reference Sheet (charlesvestal/fm1-velocity) */}
+        {manualOverlayOn && (
+          <div className="bg-[var(--surface)] border border-[var(--accent)] rounded-[2px] p-4 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--outline)] pb-2.5">
+              <div>
+                <h3 className="font-display text-base font-bold text-[var(--accent)]">
+                  FM-1 Key-by-Key Manual &amp; Aftertouch Map (fm1-velocity)
+                </h3>
+                <p className="text-xs text-[var(--dim)]">
+                  White keys 1–16 carry continuous pressure aftertouch; black keys, panel buttons, and encoders do not have aftertouch.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualOverlayOn(false)}
+                className="px-3 py-1 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
+              >
+                Hide Overlay
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs">
+              {/* Aftertouch vs Non-Aftertouch Matrix */}
+              <div className="lg:col-span-5 flex flex-col gap-2 bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] p-3">
+                <div className="font-bold text-[var(--text)]">Aftertouch Hardware Sensor Map</div>
+                <div className="flex flex-col gap-1.5">
+                  <div className="p-2 rounded-[2px] bg-[var(--surface)] border border-[var(--accent)]">
+                    <span className="inline-block px-1.5 py-0.5 mr-1.5 text-[10px] font-mono-num font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)]">
+                      HAS AFTERTOUCH
+                    </span>
+                    <strong className="text-[var(--text)]">White Keys 1–16:</strong> Continuous key pressure modulates Delay Send, Delay Feedback (14%–92%), and expression.
+                  </div>
+                  <div className="p-2 rounded-[2px] bg-[var(--surface)] border border-[var(--outline)]">
+                    <span className="inline-block px-1.5 py-0.5 mr-1.5 text-[10px] font-mono-num font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--dim)]">
+                      NO AFTERTOUCH
+                    </span>
+                    <strong className="text-[var(--text)]">11 Black Keys:</strong> Play accidental notes &amp; scale steps without pressure sensing.
+                  </div>
+                  <div className="p-2 rounded-[2px] bg-[var(--surface)] border border-[var(--outline)]">
+                    <span className="inline-block px-1.5 py-0.5 mr-1.5 text-[10px] font-mono-num font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--dim)]">
+                      NO AFTERTOUCH
+                    </span>
+                    <strong className="text-[var(--text)]">14 Panel Buttons &amp; 8 Knobs:</strong> Momentary/latched switches &amp; stepped encoders.
+                  </div>
+                </div>
+              </div>
+
+              {/* Panel Buttons & White Key Punch-In FX Table */}
+              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] p-3 flex flex-col gap-1">
+                  <div className="font-bold text-[var(--text)] mb-1">16 White Keys (AT + FX Mode)</div>
+                  {PUNCH_FX_LIST.map((fx) => (
+                    <div key={fx.idx} className="flex justify-between gap-2 text-[11px]">
+                      <span className="font-mono-num font-bold text-[var(--accent)]">K{fx.keyNum} · {fx.label}</span>
+                      <span className="text-[var(--dim)] text-right">{fx.desc}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] p-3 flex flex-col gap-1">
+                  <div className="font-bold text-[var(--text)] mb-1">Panel Buttons &amp; Encoders (NO AT)</div>
+                  {(Object.keys(BUTTON_MANUAL) as ButtonLabel[]).map((btn) => (
+                    <div key={btn} className="flex justify-between gap-2 text-[11px]">
+                      <span className="font-mono-num font-bold text-[var(--text)]">{btn}</span>
+                      <span className="text-[var(--dim)] text-right">{BUTTON_MANUAL[btn].desc}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {alertText && (
           <div className="text-xs text-[var(--bad)] bg-[var(--surface)] border border-[var(--bad)] rounded-[2px] px-3 py-2 font-mono-num">

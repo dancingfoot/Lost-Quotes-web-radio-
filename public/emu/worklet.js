@@ -13,6 +13,10 @@ class Fm1 extends AudioWorkletProcessor {
   constructor() {
     super();
     this.ex = null;
+    this.mem = null;
+    this.app = {};
+    this.bootCfg = null;
+    this.currentMaster = 3600;
     this.input = null;
     this.sentBlits = -1;
     this.sentWrites = -1;
@@ -26,50 +30,68 @@ class Fm1 extends AudioWorkletProcessor {
     };
   }
 
+  async bootWasm(postType) {
+    const cfg = this.bootCfg;
+    if (!cfg) return;
+    const now = () => BigInt(Math.round(currentTime * 1e9));
+    const wasi = {
+      clock_time_get: (id, prec, out) => {
+        new DataView(this.mem.buffer).setBigUint64(out, now(), true);
+        return 0;
+      },
+      fd_write: (fd, iov, n, out) => { new DataView(this.mem.buffer).setUint32(out, 0, true); return 0; },
+      proc_exit: () => {},
+    };
+    const stub = new Proxy(wasi, { get: (t, k) => (k in t ? t[k] : () => 0) });
+    const env = new Proxy({}, { get: () => () => 0 });
+    const { instance } = await WebAssembly.instantiate(cfg.wasm, { wasi_snapshot_preview1: stub, env });
+    this.ex = instance.exports;
+    this.mem = this.ex.memory;
+    if (this.ex._initialize) this.ex._initialize();
+    this.app = globalThis.fm1App || {};
+    if (this.app.load) this.app.load(this);
+
+    const catalog = new Uint8Array(cfg.catalog);
+    if (catalog.length > 40960) throw new Error("Station catalog exceeds its flash bank");
+    new Uint8Array(this.mem.buffer, this.ex.web_catalog_buffer(), catalog.length).set(catalog);
+    this.ex.web_load_catalog(catalog.length);
+
+    const max = this.ex.web_store_max();
+    for (const [obj, bytes] of Object.entries(cfg.objStore || {})) {
+      if (obj === "flash" || !/^\d+$/.test(obj) || +obj >= this.ex.web_nobj()) continue;
+      const b = new Uint8Array(bytes).subarray(0, max);
+      new Uint8Array(this.mem.buffer, this.ex.web_store(+obj), b.length).set(b);
+      this.ex.web_store_set_len(+obj, b.length);
+    }
+    this.sentBlits = -1;
+    this.sentWrites = this.ex.web_store_writes();
+    this.ex.web_master(this.currentMaster);
+    this.ex.web_boot();
+    if (cfg.demo) {
+      const address = this.ex.web_demo_buffer(cfg.demo.byteLength);
+      if (address) new Uint8Array(this.mem.buffer, address, cfg.demo.byteLength).set(new Uint8Array(cfg.demo));
+    }
+    this.ex.web_browser_wifi();
+    this.port.postMessage({ type: postType });
+  }
+
   async onMessage(m) {
     if (m.type === "load") {
-      const now = () => BigInt(Math.round(currentTime * 1e9));
-      const wasi = {
-        clock_time_get: (id, prec, out) => {
-          new DataView(this.mem.buffer).setBigUint64(out, now(), true);
-          return 0;
-        },
-        fd_write: (fd, iov, n, out) => { new DataView(this.mem.buffer).setUint32(out, 0, true); return 0; },
-        proc_exit: () => {},
-      };
-      const stub = new Proxy(wasi, { get: (t, k) => (k in t ? t[k] : () => 0) });
-      const env = new Proxy({}, { get: () => () => 0 });
-      const { instance } = await WebAssembly.instantiate(m.wasm, { wasi_snapshot_preview1: stub, env });
-      this.ex = instance.exports;
-      this.mem = this.ex.memory;
-      if (this.ex._initialize) this.ex._initialize();
-      this.app = globalThis.fm1App || {};
-      if (this.app.load) this.app.load(this);
-      const flash = new Uint8Array(this.mem.buffer, this.ex.web_flash(), this.ex.web_flash_size());
-      if (m.store?.flash?.byteLength === flash.length) {
-        flash.set(new Uint8Array(m.store.flash));
-      } else {
-        const catalog = new Uint8Array(m.catalog);
-        if (catalog.length > 40960) throw new Error("Station catalog exceeds its flash bank");
-        new Uint8Array(this.mem.buffer, this.ex.web_catalog_buffer(), catalog.length).set(catalog);
-        this.ex.web_load_catalog(catalog.length);
-      }
-      const max = this.ex.web_store_max();
+      const objStore = {};
       for (const [obj, bytes] of Object.entries(m.store || {})) {
-        if (obj === "flash" || !/^\d+$/.test(obj) || +obj >= this.ex.web_nobj()) continue;
-        const b = new Uint8Array(bytes).subarray(0, max);
-        new Uint8Array(this.mem.buffer, this.ex.web_store(+obj), b.length).set(b);
-        this.ex.web_store_set_len(+obj, b.length);
+        if (obj === "flash" || !/^\d+$/.test(obj)) continue;
+        objStore[obj] = new Uint8Array(bytes).slice();
       }
-      this.sentWrites = this.ex.web_store_writes();
-      this.ex.web_master(m.master ?? 2800);
-      this.ex.web_boot();
-      if (m.demo) {
-        const address = this.ex.web_demo_buffer(m.demo.byteLength);
-        if (address) new Uint8Array(this.mem.buffer, address, m.demo.byteLength).set(new Uint8Array(m.demo));
-      }
-      this.ex.web_browser_wifi();
-      this.port.postMessage({ type: "ready" });
+      this.bootCfg = {
+        wasm: new Uint8Array(m.wasm).slice().buffer,
+        catalog: new Uint8Array(m.catalog).slice().buffer,
+        demo: m.demo ? new Uint8Array(m.demo).slice().buffer : null,
+        objStore,
+      };
+      this.currentMaster = m.master ?? 3600;
+      await this.bootWasm("ready");
+    } else if (m.type === "reboot_radio") {
+      await this.bootWasm("rebooted");
     } else if (!this.ex) {
       return;
     } else if (m.type === "buttons") {
@@ -79,7 +101,8 @@ class Fm1 extends AudioWorkletProcessor {
     } else if (m.type === "enc") {
       this.ex.web_enc(m.role, m.n | 0);
     } else if (m.type === "master") {
-      this.ex.web_master(m.value | 0);
+      this.currentMaster = m.value | 0;
+      this.ex.web_master(this.currentMaster);
     } else if (m.type === "sysex") {                  // a screen reader's frame: the bytes between F0 and F7
       const b = Uint8Array.from(m.bytes).subarray(0, 64);
       new Uint8Array(this.mem.buffer, this.ex.web_sysex_buf(), b.length).set(b);

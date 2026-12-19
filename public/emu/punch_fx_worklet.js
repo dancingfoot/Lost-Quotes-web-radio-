@@ -1,11 +1,26 @@
-// Real-time 16-key Punch-In FX AudioWorkletProcessor for Radio Web Quotes FM-1
+// Real-time 16-key Punch-In FX & Ableton Link BPM-Synced Vocal Gate AudioWorkletProcessor
 const RING_LEN = 44100; // 1s stereo ring buffer
+const SHUTTER_16 = [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0];
+
+const SL_PATTERNS = {
+  'sl-seq':    [1, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 0],
+  'sl-shuf':   [1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 1],
+  'sl-skip':   [1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0],
+  'sl-square': [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+  'sl-patt5':  [1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1, 0, 1, 0],
+  'sl-patt9':  [1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1],
+};
 
 class Fm1PunchFxProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.mask = 0;
     this.bpm = 120;
+    this.gateMode = 'off';
+    this.gateMix = 0.85;
+    this.beatSamplesAcc = 0;
+    this.gateEnv = 1.0;
+
     this.ringL = new Float32Array(RING_LEN);
     this.ringR = new Float32Array(RING_LEN);
     this.writeIdx = 0;
@@ -36,8 +51,20 @@ class Fm1PunchFxProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (e) => {
       const m = e.data;
       if (m.type === 'fx') {
-        const nextMask = m.mask >>> 0;
-        if (m.bpm) this.bpm = Math.max(50, Math.min(200, Number(m.bpm)));
+        if (typeof m.bpm === 'number' && Number.isFinite(m.bpm)) {
+          this.bpm = Math.max(50, Math.min(220, m.bpm));
+        }
+        if (typeof m.gateMode === 'string') {
+          this.gateMode = m.gateMode;
+        }
+        if (typeof m.gateMix === 'number' && Number.isFinite(m.gateMix)) {
+          this.gateMix = Math.max(0, Math.min(1, m.gateMix));
+        }
+        if (m.beatReset) {
+          this.beatSamplesAcc = 0;
+          this.chopPhase = 0;
+        }
+        const nextMask = m.mask !== undefined ? m.mask >>> 0 : this.mask;
         this.updateTimeMode(nextMask);
         this.mask = nextMask;
       }
@@ -80,6 +107,44 @@ class Fm1PunchFxProcessor extends AudioWorkletProcessor {
     return buf[i0] * (1 - frac) + buf[i1] * frac;
   }
 
+  evalBpmGateTarget(totalBeats) {
+    const frac = (v) => v - Math.floor(v);
+    switch (this.gateMode) {
+      case '1/4':
+        return frac(totalBeats) < 0.52 ? 1.0 : 0.02;
+      case '1/8':
+        return frac(totalBeats * 2) < 0.52 ? 1.0 : 0.02;
+      case '1/16':
+        return frac(totalBeats * 4) < 0.52 ? 1.0 : 0.02;
+      case '1/32':
+        return frac(totalBeats * 8) < 0.52 ? 1.0 : 0.02;
+      case '1/8T':
+        return frac(totalBeats * 3) < 0.52 ? 1.0 : 0.02;
+      case 'shutter': {
+        const sFloat = totalBeats * 4;
+        const sIdx = Math.floor(sFloat) % 16;
+        return SHUTTER_16[sIdx] === 1 && frac(sFloat) < 0.7 ? 1.0 : 0.03;
+      }
+      case 'pump': {
+        const p = frac(totalBeats);
+        return 0.06 + 0.94 * Math.pow(p, 0.7);
+      }
+      case 'upbeat': {
+        const p = frac(totalBeats);
+        return p >= 0.45 && p < 0.85 ? 1.0 : 0.03;
+      }
+      default: {
+        const pat = SL_PATTERNS[this.gateMode];
+        if (pat) {
+          const sFloat = totalBeats * 4;
+          const sIdx = Math.floor(sFloat) % 16;
+          return pat[sIdx] === 1 && frac(sFloat) < 0.7 ? 1.0 : 0.03;
+        }
+        return 1.0;
+      }
+    }
+  }
+
   process(inputs, outputs) {
     const input = inputs[0];
     const output = outputs[0];
@@ -104,6 +169,7 @@ class Fm1PunchFxProcessor extends AudioWorkletProcessor {
 
     const beatSamples = (sampleRate * 60) / this.bpm;
     const ringInc = (2 * Math.PI * 185) / sampleRate;
+    const gateActive = this.gateMode !== 'off' && this.gateMix > 0.005;
 
     for (let i = 0; i < len; i++) {
       const rawL = inL ? inL[i] : 0;
@@ -121,7 +187,6 @@ class Fm1PunchFxProcessor extends AudioWorkletProcessor {
         const idx = (this.stutterStart + this.stutterOffset) % RING_LEN;
         l = this.ringL[idx];
         r = this.ringR[idx];
-        // Tiny 48-sample fade at loop boundary to keep stutters smooth
         if (this.stutterOffset < 48) {
           const g = this.stutterOffset / 48;
           l *= g; r *= g;
@@ -180,7 +245,6 @@ class Fm1PunchFxProcessor extends AudioWorkletProcessor {
       }
 
       if (hasTel || hasLofi) {
-        // Telephone / Lo-Fi driven mid-band focus
         const aLo = hasTel ? 0.24 : 0.16;
         this.lp1L += aLo * (l - this.lp1L);
         this.lp1R += aLo * (r - this.lp1R);
@@ -216,6 +280,19 @@ class Fm1PunchFxProcessor extends AudioWorkletProcessor {
         r *= gate;
       } else {
         this.chopPhase = 0;
+      }
+
+      // Ableton Link BPM-synced Vocal Gate FX with anti-click smoothing & Mix control
+      const totalBeats = this.beatSamplesAcc / beatSamples;
+      this.beatSamplesAcc += 1;
+      if (gateActive) {
+        const target = this.evalBpmGateTarget(totalBeats);
+        this.gateEnv += 0.014 * (target - this.gateEnv);
+        const wetGain = (1.0 - this.gateMix) + this.gateMix * this.gateEnv;
+        l *= wetGain;
+        r *= wetGain;
+      } else {
+        this.gateEnv += 0.02 * (1.0 - this.gateEnv);
       }
 
       if (hasMute) {

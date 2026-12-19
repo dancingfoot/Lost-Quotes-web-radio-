@@ -5,20 +5,20 @@ const CHAPTERS = [
     num: '01',
     title: 'Tape Deck & Vector Ring Knobs',
     summary:
-      'The main deck mirrors the two-wheel cassette workflow: drag the tape loop or scrub the bottom timeline, switch between SAMPLE, FILTER, DELAY, GRAIN, and CUES notches, and drag any of the 4 ring knobs vertically to sculpt playback.',
+      'The main deck mirrors the two-wheel cassette workflow: drag the tape loop or scrub the bottom timeline, switch between SAMPLE, FILTER, DELAY, GRAIN, GATE, and CUES notches, and drag any of the 4 ring knobs vertically to sculpt playback.',
     tips: [
       'Tap the half-circle icon in the center column to flip instantly between Warm Paper and Pitch Black.',
-      'Click the Sliders icon to expand into the 3-pane Edit view for full cut sliders and WAV export.',
+      'Enable Ableton Link (LINK ON) to sync the BPM vocal gate FX across both the Web Editor and FM-1 unit.',
     ],
   },
   {
     num: '02',
     title: 'Archive Quotes & 8 Cue Points',
     summary:
-      'Switch between Curated Quotes, Internet Archive, NASA Media, Wikimedia, and LibriVox tabs to audition Political, Movie, and Cosmos recordings. Cue 1 (C1) auto-cues directly to each spoken timestamp.',
+      'Switch between Curated Quotes, ★ Favorites, Internet Archive, NASA Media, Wikimedia, and LibriVox tabs to audition Political, Movie, and Cosmos recordings. All edited 8-cue timestamps persist automatically.',
     tips: [
-      'Click Pick Random to jump immediately to another recording in the active provider tab.',
-      'Use Auto-Cue 8 to map all 8 cue pads across the quote timeline, or Shift+Click any pad to mark now.',
+      'Star favorite videos/quotes to save them permanently in the ★ Favorites tab.',
+      'Use Auto-Cue 8, Shift+Click, or the mobile -5s/-1s/+1s/+5s editor to set and save cue points.',
     ],
   },
   {
@@ -33,12 +33,12 @@ const CHAPTERS = [
   },
   {
     num: '04',
-    title: 'FM-1 Punch-In FX & Key Aftertouch',
+    title: 'FM-1 Ableton Link, Punch-In FX & Aftertouch Overlay',
     summary:
-      'Switch on the FM-1 Hardware Companion below to layer 4-track radio drones behind spoken clips. Hold FX (or arm FX Keys) and press white keys 1–16 for Stutter, Tape Stop, Reverse, Bitcrush, and Filters.',
+      'Switch on the FM-1 Hardware Companion to start the built-in radio stream and layer 4-track drones with BPM-synced Vocal Gates and 16 Punch-In FX.',
     tips: [
-      'Press any key with Aftertouch → Delay armed to feed the dub delay loop; press harder or drag down/up to sweep feedback (14%–92%).',
-      'Use Zoom Display in the FM-1 header whenever you want an oversized 2× rounded screen mirror.',
+      'Toggle Manual Overlay: ON/OFF on the FM-1 bar to inspect what every knob, panel button, white key (continuous Aftertouch), and black key (no Aftertouch) does.',
+      'Press any white key with Aftertouch → Delay armed to feed the dub delay loop; press harder or drag down/up to sweep feedback (14%–92%).',
     ],
   },
 ];

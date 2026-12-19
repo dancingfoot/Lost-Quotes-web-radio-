@@ -11,6 +11,7 @@ import {
   Shuffle,
   Sparkles,
   Square,
+  Star,
   Trash2,
   Volume2,
   Waves,
@@ -25,7 +26,7 @@ import {
 import { TalkGlobe } from './TalkGlobe';
 
 export type SourceTab = 'quotes' | 'talk' | 'input';
-type ProviderTab = 'curated' | ArchiveSource;
+type ProviderTab = 'curated' | 'favorites' | ArchiveSource;
 
 interface SourceStudioTabsProps {
   activeTab: SourceTab;
@@ -39,10 +40,17 @@ interface SourceStudioTabsProps {
   ensureAudioContext: () => Promise<AudioContext>;
   outputDeviceId: string;
   onOutputDeviceChange: (deviceId: string) => void;
+  onLiveMediaElementChange?: (
+    kind: 'video' | 'radio',
+    el: HTMLMediaElement | null,
+    label: string,
+    autoAttach?: boolean
+  ) => void;
 }
 
 const PROVIDER_TABS: Array<{ id: ProviderTab; label: string; defaultQuery: string }> = [
   { id: 'curated', label: 'Curated Quotes', defaultQuery: '' },
+  { id: 'favorites', label: '★ Favorites', defaultQuery: '' },
   { id: 'archive', label: 'Internet Archive', defaultQuery: 'kennedy speech' },
   { id: 'nasa', label: 'NASA Media', defaultQuery: 'apollo 11' },
   { id: 'wikimedia', label: 'Wikimedia', defaultQuery: 'speech' },
@@ -75,6 +83,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   ensureAudioContext,
   outputDeviceId,
   onOutputDeviceChange,
+  onLiveMediaElementChange,
 }) => {
   // --- Tab 1: Archive & Video Quotes ---
   const [providerTab, setProviderTab] = useState<ProviderTab>('curated');
@@ -83,35 +92,102 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   const [providerResults, setProviderResults] = useState<Partial<Record<ArchiveSource, QuoteItem[]>>>({});
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
+
+  const [favoriteQuotes, setFavoriteQuotes] = useState<QuoteItem[]>(() => {
+    try {
+      const savedQuotes = localStorage.getItem('rtd-favorite-quotes-v1');
+      if (savedQuotes) {
+        const parsed = JSON.parse(savedQuotes);
+        if (Array.isArray(parsed)) return parsed;
+      }
+      const savedIds = localStorage.getItem('rtd-favorite-quote-ids');
+      if (savedIds) {
+        const ids = JSON.parse(savedIds) as string[];
+        if (Array.isArray(ids)) {
+          return CURATED_QUOTES.filter((q) => ids.includes(q.id));
+        }
+      }
+    } catch {}
+    return [];
+  });
+
+  const favoriteIds = favoriteQuotes.map((q) => q.id);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rtd-favorite-quotes-v1', JSON.stringify(favoriteQuotes));
+      localStorage.setItem('rtd-favorite-quote-ids', JSON.stringify(favoriteQuotes.map((q) => q.id)));
+    } catch {}
+  }, [favoriteQuotes]);
+
+  const toggleFavorite = (item: QuoteItem, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setFavoriteQuotes((prev) =>
+      prev.some((q) => q.id === item.id) ? prev.filter((q) => q.id !== item.id) : [...prev, item]
+    );
+  };
+
+  const getCueStorageKey = (item: QuoteItem) =>
+    `rtd-cues-${item.id || item.externalId || item.videoUrl || item.audioUrl || item.title}`;
+
   const [selectedQuote, setSelectedQuote] = useState<QuoteItem>(CURATED_QUOTES[0]);
   const [resolvingMedia, setResolvingMedia] = useState(false);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [currentMediaTime, setCurrentMediaTime] = useState(0);
 
-  const [cuePoints, setCuePoints] = useState<(number | null)[]>(() => [
-    CURATED_QUOTES[0].startSec > 0 ? CURATED_QUOTES[0].startSec : 0,
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
-  ]);
+  const [cuePoints, setCuePoints] = useState<(number | null)[]>(() => {
+    try {
+      const saved = localStorage.getItem(getCueStorageKey(CURATED_QUOTES[0]));
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length === 8) return parsed;
+      }
+    } catch {}
+    return [
+      CURATED_QUOTES[0].startSec > 0 ? CURATED_QUOTES[0].startSec : 0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ];
+  });
   const [activeCueIdx, setActiveCueIdx] = useState<number>(0);
+  const [cueTimeDraft, setCueTimeDraft] = useState<string>(() =>
+    String(Number((cuePoints[0] ?? 0).toFixed(1)))
+  );
+
+  useEffect(() => {
+    setCueTimeDraft(String(Number((cuePoints[activeCueIdx] ?? 0).toFixed(1))));
+  }, [activeCueIdx, cuePoints]);
+
+  useEffect(() => {
+    if (!selectedQuote) return;
+    try {
+      localStorage.setItem(getCueStorageKey(selectedQuote), JSON.stringify(cuePoints));
+    } catch {}
+  }, [cuePoints, selectedQuote]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const quoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const pendingSeekRef = useRef<number | null>(CURATED_QUOTES[0].startSec || 0);
 
-  const visibleQuotes: QuoteItem[] =
-    providerTab === 'curated'
-      ? quoteCategory === 'all'
-        ? CURATED_QUOTES
-        : CURATED_QUOTES.filter((q) => q.category === quoteCategory)
-      : providerResults[providerTab] || [];
-
   const applyInitialCuesForQuote = (item: QuoteItem, dur = 0) => {
+    const key = getCueStorageKey(item);
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length === 8) {
+          setCuePoints(parsed);
+          setActiveCueIdx(0);
+          return;
+        }
+      }
+    } catch {}
+
     const quoteTs = item.startSec > 0 ? item.startSec : 0;
     const next: (number | null)[] = [quoteTs, null, null, null, null, null, null, null];
     if (dur > 8) {
@@ -124,6 +200,19 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
     setCuePoints(next);
     setActiveCueIdx(0);
   };
+
+  const rawVisibleQuotes: QuoteItem[] =
+    providerTab === 'favorites'
+      ? favoriteQuotes
+      : providerTab === 'curated'
+      ? quoteCategory === 'all'
+        ? CURATED_QUOTES
+        : CURATED_QUOTES.filter((q) => q.category === quoteCategory)
+      : providerResults[providerTab] || [];
+
+  const visibleQuotes: QuoteItem[] = Array.from(
+    new Map(rawVisibleQuotes.map((q) => [q.id, q])).values()
+  );
 
   const getActiveMediaEl = (): HTMLMediaElement | null => {
     return selectedQuote.videoUrl ? videoRef.current : quoteAudioRef.current;
@@ -195,10 +284,17 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
       );
       const data = (await res.json()) as { items?: QuoteItem[]; error?: string };
       if (!res.ok) throw new Error(data.error || 'Archive search failed');
-      const items = (data.items || []).map((it) => ({
-        ...it,
-        category: 'political' as QuoteCategory,
-      }));
+      const items = Array.from(
+        new Map(
+          (data.items || []).map((it) => [
+            it.id,
+            {
+              ...it,
+              category: 'political' as QuoteCategory,
+            },
+          ])
+        ).values()
+      );
       setProviderResults((prev) => ({ ...prev, [source]: items }));
       if (items[0]) {
         void resolveAndLoadQuote(items[0], false);
@@ -213,11 +309,11 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   const handleSelectProviderTab = (tab: ProviderTab) => {
     setProviderTab(tab);
     setSearchError('');
-    if (tab !== 'curated' && !providerResults[tab]?.length) {
+    if (tab !== 'curated' && tab !== 'favorites' && !providerResults[tab]?.length) {
       const cfg = PROVIDER_TABS.find((t) => t.id === tab);
       const q = archiveQuery.trim() || cfg?.defaultQuery || 'speech';
       if (!archiveQuery.trim()) setArchiveQuery(q);
-      void runProviderSearch(tab, q);
+      void runProviderSearch(tab as ArchiveSource, q);
     }
   };
 
@@ -326,8 +422,31 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
     setSelectedStation(st);
     setSelectionSeq((n) => n + 1);
     audio.src = `/api/radio-stream?url=${encodeURIComponent(st.url)}`;
+    onLiveMediaElementChange?.('radio', audio, `${st.title} (${st.city})`, true);
     audio.play().then(() => setPreviewStationId(st.id)).catch(() => setPreviewStationId(null));
   };
+
+  useEffect(() => {
+    if (activeTab !== 'quotes') {
+      onLiveMediaElementChange?.('video', null, '', false);
+      return;
+    }
+    const el = selectedQuote.videoUrl
+      ? videoRef.current
+      : selectedQuote.audioUrl
+      ? quoteAudioRef.current
+      : null;
+    onLiveMediaElementChange?.('video', el, el ? selectedQuote.title : '', true);
+  }, [activeTab, selectedQuote.id, selectedQuote.videoUrl, selectedQuote.audioUrl, selectedQuote.title]);
+
+  useEffect(() => {
+    if (activeTab !== 'talk') {
+      onLiveMediaElementChange?.('radio', null, '', false);
+      return;
+    }
+    const el = radioPreviewRef.current;
+    onLiveMediaElementChange?.('radio', el, `${selectedStation.title} (${selectedStation.city})`, true);
+  }, [activeTab, selectedStation.id, selectedStation.title, selectedStation.city]);
 
   // --- Tab 3: USB & Audio Input ---
   const [inputDevices, setInputDevices] = useState<MediaDeviceInfo[]>([]);
@@ -501,7 +620,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
       if (secs >= 20) finishInputRecording();
     }, 100);
     return () => clearInterval(id);
-  });
+  }, [recordingInput]);
 
   const startInputRecording = () => {
     if (!inputActive) return;
@@ -629,11 +748,18 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                 </button>
               ))}
             </div>
+          ) : providerTab === 'favorites' ? (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] text-xs text-[var(--dim)]">
+              <span>
+                Showing <strong className="text-[var(--text)]">{favoriteQuotes.length}</strong> starred favorite
+                {favoriteQuotes.length === 1 ? '' : 's'} (saved across sessions). Click ★ on any quote or video to add or remove.
+              </span>
+            </div>
           ) : (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void runProviderSearch(providerTab, archiveQuery);
+                void runProviderSearch(providerTab as ArchiveSource, archiveQuery);
               }}
               className="flex flex-wrap sm:flex-nowrap items-center gap-2"
             >
@@ -668,34 +794,44 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
             <div className="lg:col-span-5 max-h-[430px] overflow-y-auto border border-[var(--outline)] rounded-[2px] divide-y divide-[var(--track)] bg-[var(--surface)]">
               {visibleQuotes.map((item) => {
                 const active = selectedQuote.id === item.id;
+                const isFav = favoriteIds.includes(item.id);
                 return (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
                     onClick={() => void resolveAndLoadQuote(item, false)}
-                    className={`w-full text-left px-3.5 py-3 transition-colors cursor-pointer ${
+                    className={`w-full text-left px-3.5 py-3 transition-colors cursor-pointer flex items-start justify-between gap-2 ${
                       active ? 'bg-[var(--raised)]' : 'hover:bg-[var(--bg)]'
                     }`}
                   >
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span
-                        className={`text-sm font-bold truncate ${
-                          active ? 'text-[var(--accent)]' : 'text-[var(--text)]'
-                        }`}
-                      >
-                        {item.title}
-                      </span>
-                      <span className="text-[11px] font-mono-num text-[var(--dim)] shrink-0">
-                        {item.source.toUpperCase()}
-                        {item.startSec > 0 ? ` · @${formatTime(item.startSec)}` : ''}
-                      </span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span
+                          className={`text-sm font-bold truncate ${
+                            active ? 'text-[var(--accent)]' : 'text-[var(--text)]'
+                          }`}
+                        >
+                          {item.title}
+                        </span>
+                        <span className="text-[11px] font-mono-num text-[var(--dim)] shrink-0">
+                          {item.source.toUpperCase()}
+                          {item.startSec > 0 ? ` · @${formatTime(item.startSec)}` : ''}
+                        </span>
+                      </div>
+                      <div className="text-xs text-[var(--dim)] mt-0.5 truncate">
+                        {item.speaker}
+                        {item.year ? ` · ${item.year}` : ''}
+                      </div>
+                      <p className="text-xs text-[var(--text)] mt-1 line-clamp-2 italic">&quot;{item.quoteText}&quot;</p>
                     </div>
-                    <div className="text-xs text-[var(--dim)] mt-0.5 truncate">
-                      {item.speaker}
-                      {item.year ? ` · ${item.year}` : ''}
-                    </div>
-                    <p className="text-xs text-[var(--text)] mt-1 line-clamp-2 italic">&quot;{item.quoteText}&quot;</p>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={(e) => toggleFavorite(item, e)}
+                      title={isFav ? 'Remove from favorites' : 'Mark as favorite'}
+                      className="p-1.5 text-[var(--dim)] hover:text-[var(--accent)] shrink-0 cursor-pointer"
+                    >
+                      <Star className={`w-4 h-4 ${isFav ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                    </button>
+                  </div>
                 );
               })}
               {visibleQuotes.length === 0 && !searching && (
@@ -732,6 +868,9 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                         pendingSeekRef.current = null;
                       }
                     }}
+                    onPlay={(e) =>
+                      onLiveMediaElementChange?.('video', e.currentTarget, selectedQuote.title, true)
+                    }
                     onTimeUpdate={(e) => setCurrentMediaTime(e.currentTarget.currentTime)}
                     className="w-full h-full object-contain bg-black"
                   />
@@ -754,6 +893,9 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                           pendingSeekRef.current = null;
                         }
                       }}
+                      onPlay={(e) =>
+                        onLiveMediaElementChange?.('video', e.currentTarget, selectedQuote.title, true)
+                      }
                       onTimeUpdate={(e) => setCurrentMediaTime(e.currentTarget.currentTime)}
                       className="w-full max-w-sm"
                     />
@@ -765,20 +907,34 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <div className="min-w-0">
-                  <h3 className="text-sm font-bold text-[var(--text)] truncate">{selectedQuote.title}</h3>
-                  <p className="text-xs text-[var(--dim)]">
-                    {selectedQuote.speaker} ·{' '}
-                    <a
-                      href={selectedQuote.pageUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="underline underline-offset-2 hover:text-[var(--text)]"
-                    >
-                      Source page
-                    </a>
-                  </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={(e) => toggleFavorite(selectedQuote, e)}
+                    title={favoriteIds.includes(selectedQuote.id) ? 'Remove from favorites' : 'Mark as favorite'}
+                    className="p-1 text-[var(--dim)] hover:text-[var(--accent)] shrink-0 cursor-pointer"
+                  >
+                    <Star
+                      className={`w-4 h-4 ${
+                        favoriteIds.includes(selectedQuote.id) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''
+                      }`}
+                    />
+                  </button>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-[var(--text)] truncate">{selectedQuote.title}</h3>
+                    <p className="text-xs text-[var(--dim)]">
+                      {selectedQuote.speaker} ·{' '}
+                      <a
+                        href={selectedQuote.pageUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline underline-offset-2 hover:text-[var(--text)]"
+                      >
+                        Source page
+                      </a>
+                    </p>
+                  </div>
                 </div>
                 <span className="text-xs font-mono-num font-bold text-[var(--accent)] shrink-0">
                   {formatTime(currentMediaTime)}
@@ -846,6 +1002,102 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                       </button>
                     );
                   })}
+                </div>
+
+                {/* Active Cue Time Editor */}
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] p-2 text-xs mt-1">
+                  <span className="font-bold text-[var(--text)]">
+                    Edit Cue {activeCueIdx + 1} Time:
+                  </span>
+                  <div className="flex items-center gap-1.5 font-mono-num">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = cuePoints[activeCueIdx] ?? 0;
+                        const next = Math.max(0, cur - 5);
+                        setCuePoints((p) => {
+                          const c = [...p];
+                          c[activeCueIdx] = Number(next.toFixed(2));
+                          return c;
+                        });
+                        jumpToTimestamp(next, false);
+                      }}
+                      className="px-3.5 py-2 text-sm font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] hover:border-[var(--accent)] cursor-pointer"
+                    >
+                      -5s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = cuePoints[activeCueIdx] ?? 0;
+                        const next = Math.max(0, cur - 1);
+                        setCuePoints((p) => {
+                          const c = [...p];
+                          c[activeCueIdx] = Number(next.toFixed(2));
+                          return c;
+                        });
+                        jumpToTimestamp(next, false);
+                      }}
+                      className="px-3.5 py-2 text-sm font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] hover:border-[var(--accent)] cursor-pointer"
+                    >
+                      -1s
+                    </button>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max={mediaDuration || 3600}
+                      value={cueTimeDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCueTimeDraft(raw);
+                        const val = parseFloat(raw);
+                        if (!isNaN(val) && val >= 0) {
+                          setCuePoints((p) => {
+                            const c = [...p];
+                            c[activeCueIdx] = Number(val.toFixed(2));
+                            return c;
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        setCueTimeDraft(String(Number((cuePoints[activeCueIdx] ?? 0).toFixed(1))));
+                      }}
+                      className="w-24 px-3 py-2 bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] text-center text-sm font-bold text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = cuePoints[activeCueIdx] ?? 0;
+                        const next = cur + 1;
+                        setCuePoints((p) => {
+                          const c = [...p];
+                          c[activeCueIdx] = Number(next.toFixed(2));
+                          return c;
+                        });
+                        jumpToTimestamp(next, false);
+                      }}
+                      className="px-3.5 py-2 text-sm font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] hover:border-[var(--accent)] cursor-pointer"
+                    >
+                      +1s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = cuePoints[activeCueIdx] ?? 0;
+                        const next = cur + 5;
+                        setCuePoints((p) => {
+                          const c = [...p];
+                          c[activeCueIdx] = Number(next.toFixed(2));
+                          return c;
+                        });
+                        jumpToTimestamp(next, false);
+                      }}
+                      className="px-3.5 py-2 text-sm font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] hover:border-[var(--accent)] cursor-pointer"
+                    >
+                      +5s
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -987,7 +1239,18 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
               />
             </div>
 
-            <audio ref={radioPreviewRef} className="hidden" />
+            <audio
+              ref={radioPreviewRef}
+              onPlay={(e) =>
+                onLiveMediaElementChange?.(
+                  'radio',
+                  e.currentTarget,
+                  `${selectedStation.title} (${selectedStation.city})`,
+                  true
+                )
+              }
+              className="hidden"
+            />
 
             <div className="max-h-[360px] overflow-y-auto border border-[var(--outline)] rounded-[2px] divide-y divide-[var(--track)] bg-[var(--surface)]">
               {filteredTalk.map((st) => {
@@ -1100,7 +1363,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                 >
                   <option value="">Default System / USB Input</option>
                   {inputDevices.map((dev, i) => (
-                    <option key={dev.deviceId || i} value={dev.deviceId}>
+                    <option key={`${dev.deviceId || 'in'}-${i}`} value={dev.deviceId}>
                       {dev.label || `Audio Input ${i + 1}`}
                     </option>
                   ))}
@@ -1118,7 +1381,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                 >
                   <option value="">Default Output Device</option>
                   {outputDevices.map((dev, i) => (
-                    <option key={dev.deviceId || i} value={dev.deviceId}>
+                    <option key={`${dev.deviceId || 'out'}-${i}`} value={dev.deviceId}>
                       {dev.label || `Audio Output ${i + 1}`}
                     </option>
                   ))}

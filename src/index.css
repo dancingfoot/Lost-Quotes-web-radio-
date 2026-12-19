@@ -71,7 +71,7 @@ input[type="range"] {
   touch-action: manipulation;
 }
 
-.fm1-device svg {
+.fm1-device > svg {
   position: absolute;
   inset: 0;
   width: 100%;

@@ -162,19 +162,23 @@ function buildApp() {
           response?: { docs?: Array<{ identifier: string; title?: string; year?: string | number; creator?: string; description?: string }> };
         };
         const docs = data.response?.docs || [];
-        const items = docs.map((d) => ({
-          id: `ia-${d.identifier}`,
-          source: 'archive' as const,
-          externalId: d.identifier,
-          title: String(d.title || d.identifier),
-          speaker: Array.isArray(d.creator) ? d.creator[0] : String(d.creator || 'Internet Archive'),
-          year: d.year ? String(d.year) : '',
-          quoteText: typeof d.description === 'string' ? d.description.replace(/<[^>]+>/g, '').slice(0, 180) : 'Public-domain Internet Archive video',
-          startSec: 0,
-          mediaType: 'video' as const,
-          thumbnailUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
-          pageUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
-        }));
+        const dedupeById = <T extends { id: string }>(list: T[]) =>
+          Array.from(new Map(list.map((item) => [item.id, item])).values());
+        const items = dedupeById(
+          docs.map((d) => ({
+            id: `ia-${d.identifier}`,
+            source: 'archive' as const,
+            externalId: d.identifier,
+            title: String(d.title || d.identifier),
+            speaker: Array.isArray(d.creator) ? d.creator[0] : String(d.creator || 'Internet Archive'),
+            year: d.year ? String(d.year) : '',
+            quoteText: typeof d.description === 'string' ? d.description.replace(/<[^>]+>/g, '').slice(0, 180) : 'Public-domain Internet Archive video',
+            startSec: 0,
+            mediaType: 'video' as const,
+            thumbnailUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
+            pageUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+          }))
+        );
         const payload = { items };
         setCached(cacheKey, payload);
         res.json(payload);
@@ -192,26 +196,31 @@ function buildApp() {
           };
         };
         const rawItems = data.collection?.items || [];
-        const items = rawItems
-          .map((entry) => {
-            const meta = entry.data?.[0];
-            if (!meta?.nasa_id) return null;
-            const thumb = entry.links?.find((l) => l.rel === 'preview')?.href;
-            return {
-              id: `nasa-${meta.nasa_id}`,
-              source: 'nasa' as const,
-              externalId: meta.nasa_id,
-              title: meta.title || meta.nasa_id,
-              speaker: meta.center ? `NASA ${meta.center}` : 'NASA Archive',
-              year: meta.date_created ? meta.date_created.slice(0, 4) : '',
-              quoteText: (meta.description || 'NASA mission archive recording').slice(0, 180),
-              startSec: 0,
-              mediaType: meta.media_type === 'audio' ? ('audio' as const) : ('video' as const),
-              thumbnailUrl: thumb,
-              pageUrl: `https://images.nasa.gov/details/${encodeURIComponent(meta.nasa_id)}`,
-            };
-          })
-          .filter((x): x is NonNullable<typeof x> => x !== null);
+        const items = Array.from(
+          new Map(
+            rawItems
+              .map((entry) => {
+                const meta = entry.data?.[0];
+                if (!meta?.nasa_id) return null;
+                const thumb = entry.links?.find((l) => l.rel === 'preview')?.href;
+                return {
+                  id: `nasa-${meta.nasa_id}`,
+                  source: 'nasa' as const,
+                  externalId: meta.nasa_id,
+                  title: meta.title || meta.nasa_id,
+                  speaker: meta.center ? `NASA ${meta.center}` : 'NASA Archive',
+                  year: meta.date_created ? meta.date_created.slice(0, 4) : '',
+                  quoteText: (meta.description || 'NASA mission archive recording').slice(0, 180),
+                  startSec: 0,
+                  mediaType: meta.media_type === 'audio' ? ('audio' as const) : ('video' as const),
+                  thumbnailUrl: thumb,
+                  pageUrl: `https://images.nasa.gov/details/${encodeURIComponent(meta.nasa_id)}`,
+                };
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+              .map((x) => [x.id, x] as const)
+          ).values()
+        );
         const payload = { items };
         setCached(cacheKey, payload);
         res.json(payload);
@@ -262,8 +271,8 @@ function buildApp() {
           };
         };
 
-        const items = Object.values(infoData.query?.pages || {})
-          .map((p) => {
+        const rawWikiItems = Object.entries(infoData.query?.pages || {})
+          .map(([pageKey, p]) => {
             const info = p.imageinfo?.[0];
             if (!info?.url) return null;
             const mime = (info.mime || '').toLowerCase();
@@ -276,8 +285,9 @@ function buildApp() {
             if (!isAv) return null;
             const isVideo = mime.startsWith('video/') || /\.(ogv|webm|mp4)$/i.test(cleanUrl);
             const cleanTitle = (p.title || '').replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/_/g, ' ');
+            const slug = cleanTitle.slice(0, 24).replace(/[^a-zA-Z0-9_-]/g, '');
             return {
-              id: `wiki-${cleanTitle.slice(0, 36).replace(/[^a-zA-Z0-9_-]/g, '')}`,
+              id: `wiki-${pageKey}-${slug || 'media'}`,
               source: 'wikimedia' as const,
               externalId: cleanTitle,
               title: cleanTitle,
@@ -293,6 +303,7 @@ function buildApp() {
           })
           .filter((x): x is NonNullable<typeof x> => x !== null);
 
+        const items = Array.from(new Map(rawWikiItems.map((it) => [it.id, it])).values());
         const payload = { items: items.slice(0, 12) };
         setCached(cacheKey, payload, 300_000);
         res.json(payload);
@@ -312,25 +323,30 @@ function buildApp() {
           }>;
         };
         const books = data.books || [];
-        const items = books
-          .filter((b) => Boolean(b.id))
-          .map((b) => {
-            const author = b.authors?.[0]
-              ? `${b.authors[0].first_name || ''} ${b.authors[0].last_name || ''}`.trim()
-              : 'LibriVox Reader';
-            return {
-              id: `lv-${b.id}`,
-              source: 'librivox' as const,
-              externalId: String(b.id),
-              title: b.title || `LibriVox #${b.id}`,
-              speaker: author || 'LibriVox',
-              year: b.copyright_year || '',
-              quoteText: (b.description || 'Public-domain spoken-word recording').replace(/<[^>]+>/g, '').slice(0, 180),
-              startSec: 0,
-              mediaType: 'audio' as const,
-              pageUrl: b.url_librivox || `https://librivox.org`,
-            };
-          });
+        const items = Array.from(
+          new Map(
+            books
+              .filter((b) => Boolean(b.id))
+              .map((b) => {
+                const author = b.authors?.[0]
+                  ? `${b.authors[0].first_name || ''} ${b.authors[0].last_name || ''}`.trim()
+                  : 'LibriVox Reader';
+                const item = {
+                  id: `lv-${b.id}`,
+                  source: 'librivox' as const,
+                  externalId: String(b.id),
+                  title: b.title || `LibriVox #${b.id}`,
+                  speaker: author || 'LibriVox',
+                  year: b.copyright_year || '',
+                  quoteText: (b.description || 'Public-domain spoken-word recording').replace(/<[^>]+>/g, '').slice(0, 180),
+                  startSec: 0,
+                  mediaType: 'audio' as const,
+                  pageUrl: b.url_librivox || `https://librivox.org`,
+                };
+                return [item.id, item] as const;
+              })
+          ).values()
+        );
         const payload = { items };
         setCached(cacheKey, payload);
         res.json(payload);
