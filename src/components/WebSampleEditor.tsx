@@ -29,8 +29,19 @@ import {
   SL2_STEP_SIZES,
   SL2_STEP_TYPES,
   createDefaultSl2Params,
+  getSl2PatternById,
+  cloneSteps,
   type Sl2Params,
 } from '../utils/sl2Slicer';
+import {
+  buildAutoCueProfiles,
+  createDefaultCueProfile,
+  formatCueCompactMeta,
+  migrateCueData,
+  type CueEngineMode,
+  type CueFxSnapshot,
+  type CueProfile,
+} from '../utils/cueProfiles';
 
 export type LiveMediaSourceKind = 'video' | 'radio';
 export type LiveRouteFilter = 'all' | 'video' | 'radio';
@@ -207,8 +218,25 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
     const [grainSizeMs, setGrainSizeMs] = useState(140);
     const [grainScatter, setGrainScatter] = useState(0.35);
 
-    const [cuePoints, setCuePoints] = useState<number[]>(() => Array(8).fill(0));
+    const [cueProfiles, setCueProfiles] = useState<CueProfile[]>(() =>
+      Array.from({ length: 8 }, () => createDefaultCueProfile(0, 0))
+    );
+    const cuePoints = cueProfiles.map((c) => c.startSec);
     const [activeCueIdx, setActiveCueIdx] = useState<number>(0);
+    const [cuePlayState, setCuePlayState] = useState<{
+      cueIdx: number;
+      mode: 'stopped' | 'playing' | 'paused';
+      pausedSec: number;
+    }>({ cueIdx: 0, mode: 'stopped', pausedSec: 0 });
+    const suppressCueSyncRef = useRef(false);
+    const cuePressRef = useRef<{
+      cueIdx: number;
+      downAt: number;
+      wasPlayingSame: boolean;
+      shiftKey: boolean;
+      pointerId: number | null;
+    } | null>(null);
+    const CUE_HOLD_MS = 280;
 
     const [filterMode, setFilterMode] = useState<FilterMode>('off');
     const [filterCutoff, setFilterCutoff] = useState(4200);
@@ -733,7 +761,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
         const elapsed = (fxNodesRef.current.input.context.currentTime - st.startedAt) * st.rate;
         const span = Math.max(0.05, st.trimEndSec - st.trimStartSec);
         if (st.loop) {
-          const offsetWithinTrim = st.offsetSec - st.trimStartSec;
+          const offsetWithinTrim = Math.max(0, st.offsetSec - st.trimStartSec);
           return st.trimStartSec + ((offsetWithinTrim + elapsed) % span);
         }
         return Math.min(st.trimEndSec, st.offsetSec + elapsed);
@@ -741,39 +769,78 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       return playheadRef.current * raw.duration;
     };
 
-    const startPlayback = async (overrideStartSec?: number) => {
+    const startPlayback = async (
+      overrideStartSec?: number,
+      overrides?: {
+        loopStartSec?: number;
+        endSec?: number;
+        rate?: number;
+        loop?: boolean;
+        reversed?: boolean;
+        grainMode?: boolean;
+        grainSizeMs?: number;
+        grainScatter?: number;
+        fx?: CueFxSnapshot;
+      }
+    ) => {
       const raw = rawBufferRef.current;
       if (!raw) return;
       stopPlayback();
       const { ac, fx } = await ensureFxGraph();
       await ac.resume();
 
+      const effFilterMode = overrides?.fx?.filterMode ?? filterMode;
+      const effFilterCutoff = overrides?.fx?.filterCutoff ?? filterCutoff;
+      const effFilterQ = overrides?.fx?.filterQ ?? filterQ;
+      const effDrive = overrides?.fx?.drive ?? drive;
+      const effDelayTimeMs = overrides?.fx?.delayTimeMs ?? delayTimeMs;
+      const effDelayFb = overrides?.fx?.delayFeedback ?? delayFeedback;
+      const effDelayMix = overrides?.fx?.delayMix ?? delayMix;
+      const effReverbMix = overrides?.fx?.reverbMix ?? reverbMix;
+      const effRate = overrides?.rate ?? playbackRate;
+      const effLoop = overrides?.loop ?? loop;
+      const effReversed = overrides?.reversed ?? reversed;
+      const effGrainMode = overrides?.grainMode ?? grainMode;
+      const effGrainSizeMs = overrides?.grainSizeMs ?? grainSizeMs;
+      const effGrainScatter = overrides?.grainScatter ?? grainScatter;
+
       const now = ac.currentTime;
-      fx.filter.type = filterMode === 'off' ? 'lowpass' : filterMode;
-      fx.filter.frequency.setValueAtTime(filterMode === 'off' ? 20000 : filterCutoff, now);
-      fx.filter.Q.setValueAtTime(filterMode === 'off' ? 0.7 : filterQ, now);
-      fx.driveNode.curve = makeDriveCurve(drive);
-      fx.delay.delayTime.setValueAtTime(delayTimeMs / 1000, now);
-      fx.delayFb.gain.setValueAtTime(delayFeedback, now);
-      fx.delayWet.gain.setValueAtTime(delayMix, now);
-      fx.reverbWet.gain.setValueAtTime(reverbMix, now);
+      fx.filter.type = effFilterMode === 'off' ? 'lowpass' : effFilterMode;
+      fx.filter.frequency.setValueAtTime(effFilterMode === 'off' ? 20000 : effFilterCutoff, now);
+      fx.filter.Q.setValueAtTime(effFilterMode === 'off' ? 0.7 : effFilterQ, now);
+      fx.driveNode.curve = makeDriveCurve(effDrive);
+      fx.delay.delayTime.setValueAtTime(effDelayTimeMs / 1000, now);
+      fx.delayFb.gain.setValueAtTime(effDelayFb, now);
+      fx.delayWet.gain.setValueAtTime(effDelayMix, now);
+      fx.reverbWet.gain.setValueAtTime(effReverbMix, now);
       fx.masterOut.gain.setValueAtTime(outputGain, now);
 
-      const buf = reversed ? revBufferRef.current || raw : raw;
-      const trimStartSec = Math.max(0, Math.min(buf.duration - 0.05, trimStart * buf.duration));
-      const trimEndSec = Math.max(trimStartSec + 0.05, Math.min(buf.duration, trimEnd * buf.duration));
+      const buf = effReversed ? revBufferRef.current || raw : raw;
+      const effLoopStart =
+        overrides?.loopStartSec !== undefined
+          ? Math.max(0, Math.min(buf.duration - 0.05, overrides.loopStartSec))
+          : Math.max(0, Math.min(buf.duration - 0.05, trimStart * buf.duration));
+      const trimStartSec = effLoopStart;
+      const baseEndSec =
+        overrides?.endSec !== undefined && overrides.endSec > 0.05
+          ? overrides.endSec
+          : trimEnd * buf.duration;
       const initialPos =
         overrideStartSec !== undefined
           ? Math.max(0, Math.min(buf.duration - 0.04, overrideStartSec))
-          : trimStartSec;
+          : effLoopStart;
+      const trimEndSec = Math.max(
+        Math.min(buf.duration, Math.max(effLoopStart, initialPos) + 0.05),
+        Math.min(buf.duration, baseEndSec)
+      );
 
-      if (grainMode) {
+      if (effGrainMode) {
         setIsPlaying(true);
         const anchor = overrideStartSec !== undefined ? initialPos : trimStartSec;
         const span = Math.max(0.05, trimEndSec - anchor);
-        const intervalMs = Math.max(45, Math.round(grainSizeMs * 0.55));
+        const intervalMs = Math.max(45, Math.round(effGrainSizeMs * 0.55));
         grainTimerRef.current = window.setInterval(() => {
-          const gDur = Math.max(0.04, grainSizeMs / 1000);
+          const gDur = Math.max(0.04, effGrainSizeMs / 1000);
           const gGain = ac.createGain();
           const t0 = ac.currentTime;
           gGain.gain.setValueAtTime(0.0001, t0);
@@ -782,8 +849,8 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
 
           const src = ac.createBufferSource();
           src.buffer = buf;
-          src.playbackRate.value = playbackRate;
-          const pos = anchor + Math.random() * Math.max(0, span - gDur * 0.5) * grainScatter;
+          src.playbackRate.value = effRate;
+          const pos = anchor + Math.random() * Math.max(0, span - gDur * 0.5) * effGrainScatter;
           playheadRef.current = pos / buf.duration;
           src.connect(gGain).connect(fx.deckIn);
           src.start(t0, Math.min(buf.duration - 0.04, pos), gDur);
@@ -793,15 +860,18 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
 
       const src = ac.createBufferSource();
       src.buffer = buf;
-      src.playbackRate.value = playbackRate;
-      src.loop = loop;
-      src.loopStart = trimStartSec;
-      src.loopEnd = Math.max(initialPos + 0.05, trimEndSec);
+      src.playbackRate.value = effRate;
+      src.loop = effLoop;
+      src.loopStart = effLoopStart;
+      src.loopEnd = trimEndSec;
       src.connect(fx.deckIn);
 
       src.onended = () => {
-        if (!loop && sourceNodeRef.current === src) {
+        if (!effLoop && sourceNodeRef.current === src) {
           setIsPlaying(false);
+          setCuePlayState((prev) =>
+            prev.mode === 'playing' ? { ...prev, mode: 'stopped', pausedSec: 0 } : prev
+          );
         }
       };
 
@@ -809,14 +879,14 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       playStateRef.current = {
         startedAt: ac.currentTime,
         offsetSec: initialPos,
-        trimStartSec,
+        trimStartSec: src.loopStart,
         trimEndSec: endForSingle,
-        rate: playbackRate,
-        loop,
+        rate: effRate,
+        loop: effLoop,
       };
       playheadRef.current = initialPos / buf.duration;
 
-      src.start(0, initialPos, loop ? undefined : endForSingle - initialPos);
+      src.start(0, initialPos, effLoop ? undefined : endForSingle - initialPos);
       sourceNodeRef.current = src;
       setIsPlaying(true);
     };
@@ -830,6 +900,16 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       playStateRef.current.loop = loop;
     }, [playbackRate, loop]);
 
+    useEffect(() => {
+      if (!duration || !sourceNodeRef.current) return;
+      const sSec = Math.max(0, Math.min(duration - 0.05, trimStart * duration));
+      const eSec = Math.max(Math.min(duration, sSec + 0.05), Math.min(duration, trimEnd * duration));
+      sourceNodeRef.current.loopStart = sSec;
+      sourceNodeRef.current.loopEnd = eSec;
+      playStateRef.current.trimStartSec = sSec;
+      playStateRef.current.trimEndSec = eSec;
+    }, [trimStart, trimEnd, duration]);
+
     const loadAudioBuffer = (buffer: AudioBuffer, label: string) => {
       stopPlayback();
       rawBufferRef.current = buffer;
@@ -842,18 +922,21 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       setDuration(buffer.duration);
       setTrimStart(0);
       setTrimEnd(1);
-      let nextCues = buildEvenCues(buffer.duration, 0, 1);
+      let nextCues = buildAutoCueProfiles(buffer.duration, 0, 1);
       try {
         const saved = localStorage.getItem(`rtd-deck-cues-${label}`);
         if (saved) {
           const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length === 8 && parsed.every((v) => typeof v === 'number')) {
-            nextCues = parsed.map((v) => Math.max(0, Math.min(buffer.duration - 0.04, v)));
-          }
+          nextCues = migrateCueData(parsed, buffer.duration);
         }
       } catch {}
-      setCuePoints(nextCues);
+      suppressCueSyncRef.current = true;
+      setCueProfiles(nextCues);
       setActiveCueIdx(0);
+      setCuePlayState({ cueIdx: 0, mode: 'stopped', pausedSec: nextCues[0]?.startSec ?? 0 });
+      window.setTimeout(() => {
+        suppressCueSyncRef.current = false;
+      }, 0);
       setErrorMsg('');
       setLoadingMsg('');
       playheadRef.current = 0;
@@ -868,8 +951,9 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       setDuration(0);
       setTrimStart(0);
       setTrimEnd(1);
-      setCuePoints(Array(8).fill(0));
+      setCueProfiles(Array.from({ length: 8 }, () => createDefaultCueProfile(0, 0)));
       setActiveCueIdx(0);
+      setCuePlayState({ cueIdx: 0, mode: 'stopped', pausedSec: 0 });
       setErrorMsg('');
       setLoadingMsg('');
       playheadRef.current = 0;
@@ -981,37 +1065,309 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       }
     };
 
-    const handleTriggerCue = (idx: number, e?: React.MouseEvent) => {
+    const captureCurrentFxSnapshot = (): CueFxSnapshot => ({
+      filterMode,
+      filterCutoff,
+      filterQ,
+      drive,
+      delayTimeMs,
+      delayFeedback,
+      delayMix,
+      reverbMix,
+      sl2Enabled: sl2Params.enabled,
+      sl2PatternId: sl2Params.patternId,
+      sl2StepSize: sl2Params.stepSize,
+      sl2StepType: sl2Params.stepType,
+      sl2FilterMode: sl2Params.filterMode,
+      sl2CutoffHz: sl2Params.cutoffHz,
+      sl2Resonance: sl2Params.resonance,
+      sl2Balance: sl2Params.balance,
+    });
+
+    const applyCueProfileState = (cue: CueProfile) => {
+      suppressCueSyncRef.current = true;
+      if (duration > 0) {
+        const sFrac = Math.max(0, Math.min(0.99, cue.startSec / duration));
+        const eSec = cue.endSec > cue.startSec + 0.05 ? cue.endSec : duration;
+        const eFrac = Math.max(sFrac + 0.01, Math.min(1, eSec / duration));
+        setTrimStart(sFrac);
+        setTrimEnd(eFrac);
+      }
+      setPlaybackRate(cue.speed);
+      setLoop(cue.loop);
+      setReversed(cue.reversed);
+      setGrainMode(cue.engine === 'grain');
+      setGrainSizeMs(cue.grainSizeMs);
+      setGrainScatter(cue.grainScatter);
+      setPsParams((prev) => ({
+        ...prev,
+        enabled: cue.engine === 'stretch',
+        freeze: cue.engine === 'stretch' ? cue.freeze : false,
+        stretch: cue.stretch,
+        windowSize: cue.windowSize,
+        spread: cue.spread,
+      }));
+      // Option B: apply FX snapshot ONLY if fxLock is enabled on this cue
+      if (cue.fxLock && cue.fx) {
+        const snap = cue.fx;
+        setFilterMode(snap.filterMode);
+        setFilterCutoff(snap.filterCutoff);
+        setFilterQ(snap.filterQ);
+        setDrive(snap.drive);
+        setDelayTimeMs(snap.delayTimeMs);
+        setDelayFeedback(snap.delayFeedback);
+        setDelayMix(snap.delayMix);
+        setReverbMix(snap.reverbMix);
+        const pat = getSl2PatternById(snap.sl2PatternId);
+        setSl2Params((prev) => ({
+          ...prev,
+          enabled: snap.sl2Enabled,
+          patternId: snap.sl2PatternId,
+          stepSize: snap.sl2StepSize,
+          stepType: snap.sl2StepType,
+          filterMode: snap.sl2FilterMode,
+          cutoffHz: snap.sl2CutoffHz,
+          resonance: snap.sl2Resonance,
+          balance: snap.sl2Balance,
+          ...(pat
+            ? {
+                type: pat.type,
+                stepsCount: pat.stepsCount,
+                stepsA: cloneSteps(pat.stepsA),
+                stepsB: cloneSteps(pat.stepsB),
+                dualMix: pat.dualMix,
+                fxMode: pat.fxMode,
+              }
+            : {}),
+        }));
+      }
+      window.setTimeout(() => {
+        suppressCueSyncRef.current = false;
+      }, 0);
+    };
+
+    const updateActiveCue = (patch: Partial<CueProfile>) => {
+      setCueProfiles((prev) => {
+        const next = [...prev];
+        const cur = next[activeCueIdx];
+        if (!cur) return prev;
+        next[activeCueIdx] = { ...cur, ...patch };
+        return next;
+      });
+    };
+
+    // Keep the currently active cue profile synced live as user tweaks playback/engine/FX knobs
+    useEffect(() => {
+      if (suppressCueSyncRef.current || !duration) return;
+      const engine: CueEngineMode = psParams.enabled
+        ? 'stretch'
+        : grainMode
+          ? 'grain'
+          : 'normal';
+      setCueProfiles((prev) => {
+        const cur = prev[activeCueIdx];
+        if (!cur) return prev;
+        const startSec = Number(Math.max(0, Math.min(duration - 0.04, trimStart * duration)).toFixed(2));
+        const endSec = Number(Math.max(startSec + 0.05, Math.min(duration, trimEnd * duration)).toFixed(2));
+        const nextFx = cur.fxLock ? captureCurrentFxSnapshot() : cur.fx;
+        const next: CueProfile = {
+          ...cur,
+          startSec,
+          endSec,
+          speed: playbackRate,
+          loop,
+          reversed,
+          engine,
+          grainSizeMs,
+          grainScatter,
+          stretch: psParams.stretch,
+          windowSize: psParams.windowSize,
+          freeze: psParams.freeze,
+          spread: psParams.spread,
+          fx: nextFx,
+        };
+        const out = [...prev];
+        out[activeCueIdx] = next;
+        return out;
+      });
+    }, [
+      activeCueIdx,
+      duration,
+      trimStart,
+      trimEnd,
+      playbackRate,
+      loop,
+      reversed,
+      grainMode,
+      grainSizeMs,
+      grainScatter,
+      psParams,
+      filterMode,
+      filterCutoff,
+      filterQ,
+      drive,
+      delayTimeMs,
+      delayFeedback,
+      delayMix,
+      reverbMix,
+      sl2Params.enabled,
+      sl2Params.patternId,
+      sl2Params.stepSize,
+      sl2Params.stepType,
+      sl2Params.filterMode,
+      sl2Params.cutoffHz,
+      sl2Params.resonance,
+      sl2Params.balance,
+    ]);
+
+    // 280ms Tap-Toggle (PLAY -> PAUSE -> RESUME) / Hold-Gate (Hold -> release STOP)
+    const handleCuePointerDown = (idx: number, e: React.PointerEvent) => {
       if (!duration) return;
-      if (e?.shiftKey) {
+      if (e.shiftKey) {
         const curSec = Number(getCurrentPlayheadSec().toFixed(2));
-        setCuePoints((prev) => {
+        setCueProfiles((prev) => {
           const next = [...prev];
-          next[idx] = curSec;
+          const cur = next[idx];
+          if (!cur) return prev;
+          next[idx] = {
+            ...cur,
+            startSec: curSec,
+            endSec: Math.max(curSec + 0.05, cur.endSec > curSec ? cur.endSec : duration),
+          };
           return next;
         });
         setActiveCueIdx(idx);
+        cuePressRef.current = {
+          cueIdx: idx,
+          downAt: performance.now(),
+          wasPlayingSame: false,
+          shiftKey: true,
+          pointerId: e.pointerId,
+        };
         return;
       }
+
+      const cue = cueProfiles[idx];
+      if (!cue) return;
+      const isSamePlaying = isPlaying && cuePlayState.cueIdx === idx && cuePlayState.mode === 'playing';
+      const isSamePaused = cuePlayState.cueIdx === idx && cuePlayState.mode === 'paused';
+
+      cuePressRef.current = {
+        cueIdx: idx,
+        downAt: performance.now(),
+        wasPlayingSame: isSamePlaying,
+        shiftKey: false,
+        pointerId: e.pointerId,
+      };
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {}
+
+      if (isSamePlaying) {
+        // Stay playing until pointerUp decides tap-to-PAUSE vs hold-to-STOP
+        return;
+      }
+
       setActiveCueIdx(idx);
-      const targetSec = Math.max(0, Math.min(duration - 0.04, cuePoints[idx] ?? 0));
-      void startPlayback(targetSec);
+      applyCueProfileState(cue);
+
+      const startAt = isSamePaused
+        ? Math.max(cue.startSec, Math.min(duration - 0.04, cuePlayState.pausedSec))
+        : Math.max(0, Math.min(duration - 0.04, cue.startSec));
+      const endAt = cue.endSec > cue.startSec + 0.05 ? cue.endSec : duration;
+
+      setCuePlayState({ cueIdx: idx, mode: 'playing', pausedSec: startAt });
+      void startPlayback(startAt, {
+        loopStartSec: cue.startSec,
+        endSec: endAt,
+        rate: cue.speed,
+        loop: cue.loop,
+        reversed: cue.reversed,
+        grainMode: cue.engine === 'grain',
+        grainSizeMs: cue.grainSizeMs,
+        grainScatter: cue.grainScatter,
+        fx: cue.fxLock ? cue.fx : undefined,
+      });
+    };
+
+    const handleCuePointerUp = (idx: number, e: React.PointerEvent) => {
+      const press = cuePressRef.current;
+      if (!press || press.cueIdx !== idx || press.pointerId !== e.pointerId) return;
+      cuePressRef.current = null;
+      if (press.shiftKey || !duration) return;
+      const cue = cueProfiles[idx];
+      if (!cue) return;
+
+      const heldMs = performance.now() - press.downAt;
+      const endAt = cue.endSec > cue.startSec + 0.05 ? cue.endSec : duration;
+
+      if (heldMs >= CUE_HOLD_MS) {
+        // Press & hold -> on release: STOP & reset to cue start
+        stopPlayback();
+        playheadRef.current = cue.startSec / duration;
+        setPlayheadNorm(cue.startSec / duration);
+        setCuePlayState({ cueIdx: idx, mode: 'stopped', pausedSec: cue.startSec });
+        return;
+      }
+
+      if (press.wasPlayingSame) {
+        // Quick tap while playing -> PAUSE at current spot until next tap (or end of cue)
+        const curSec = getCurrentPlayheadSec();
+        stopPlayback();
+        if (curSec >= endAt - 0.04) {
+          playheadRef.current = cue.startSec / duration;
+          setPlayheadNorm(cue.startSec / duration);
+          setCuePlayState({ cueIdx: idx, mode: 'stopped', pausedSec: cue.startSec });
+        } else {
+          playheadRef.current = curSec / duration;
+          setPlayheadNorm(curSec / duration);
+          setCuePlayState({ cueIdx: idx, mode: 'paused', pausedSec: curSec });
+        }
+      }
+      // Otherwise: quick tap from stopped/paused -> stay PLAYING (latched)
     };
 
     const handleMarkActiveCue = () => {
       if (!duration) return;
       const curSec = Number(getCurrentPlayheadSec().toFixed(2));
-      setCuePoints((prev) => {
+      updateActiveCue({
+        startSec: curSec,
+        endSec: Math.max(curSec + 0.05, duration),
+      });
+    };
+
+    const handleDuplicateActiveCue = () => {
+      const nextIdx = (activeCueIdx + 1) % 8;
+      const src = cueProfiles[activeCueIdx];
+      if (!src) return;
+      setCueProfiles((prev) => {
         const next = [...prev];
-        next[activeCueIdx] = curSec;
+        next[nextIdx] = {
+          ...src,
+          fx: src.fx ? { ...src.fx } : undefined,
+        };
         return next;
+      });
+      setActiveCueIdx(nextIdx);
+      applyCueProfileState(src);
+    };
+
+    const handleToggleActiveCueFxLock = () => {
+      const cur = cueProfiles[activeCueIdx];
+      if (!cur) return;
+      const nextLock = !cur.fxLock;
+      updateActiveCue({
+        fxLock: nextLock,
+        fx: nextLock ? captureCurrentFxSnapshot() : undefined,
       });
     };
 
     const handleAutoSliceTrim = () => {
       if (!duration) return;
-      setCuePoints(buildEvenCues(duration, trimStart, trimEnd));
+      const sliced = buildAutoCueProfiles(duration, trimStart, trimEnd);
+      setCueProfiles(sliced);
       setActiveCueIdx(0);
+      setCuePlayState({ cueIdx: 0, mode: 'stopped', pausedSec: sliced[0]?.startSec ?? 0 });
     };
 
     const handleWaveformSeek = (frac: number) => {
@@ -1259,9 +1615,9 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
     useEffect(() => {
       if (!duration || !sampleLabel || sampleLabel === 'Empty') return;
       try {
-        localStorage.setItem(`rtd-deck-cues-${sampleLabel}`, JSON.stringify(cuePoints));
+        localStorage.setItem(`rtd-deck-cues-${sampleLabel}`, JSON.stringify(cueProfiles));
       } catch {}
-    }, [cuePoints, duration, sampleLabel]);
+    }, [cueProfiles, duration, sampleLabel]);
 
     useEffect(() => {
       return () => {
@@ -1593,40 +1949,47 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
           </>
         );
       }
+      const activeCue = cueProfiles[activeCueIdx] ?? createDefaultCueProfile(0, duration);
       return (
         <>
-          <RingKnob
-            label="LOOP"
-            valueLabel={loop ? 'ON' : 'ONCE'}
-            norm={loop ? 1 : 0}
-            step={1}
-            onChange={(u) => setLoop(u >= 0.5)}
-          />
           <RingKnob
             label="CUE PAD"
             valueLabel={`C${activeCueIdx + 1}`}
             norm={activeCueIdx / 7}
             step={1 / 7}
-            onChange={(u) => setActiveCueIdx(Math.round(u * 7))}
-          />
-          <RingKnob
-            label="CUE POS"
-            valueLabel={`${(cuePoints[activeCueIdx] ?? 0).toFixed(1)}s`}
-            norm={duration > 0 ? (cuePoints[activeCueIdx] ?? 0) / duration : 0}
             onChange={(u) => {
-              if (!duration) return;
-              const sec = Number((u * duration).toFixed(2));
-              setCuePoints((prev) => {
-                const next = [...prev];
-                next[activeCueIdx] = sec;
-                return next;
-              });
+              const nextIdx = Math.round(u * 7);
+              setActiveCueIdx(nextIdx);
+              const target = cueProfiles[nextIdx];
+              if (target) applyCueProfileState(target);
             }}
           />
           <RingKnob
-            label="RATE"
-            valueLabel={`${playbackRate.toFixed(2)}x`}
-            norm={(playbackRate - 0.25) / 1.75}
+            label="START"
+            valueLabel={`${activeCue.startSec.toFixed(1)}s`}
+            norm={duration > 0 ? activeCue.startSec / duration : 0}
+            onChange={(u) => {
+              if (!duration) return;
+              const endLim = Math.max(0.05, (activeCue.endSec || duration) - 0.05);
+              const sec = Number(Math.min(endLim, u * duration).toFixed(2));
+              setTrimStart(sec / duration);
+            }}
+          />
+          <RingKnob
+            label="END"
+            valueLabel={`${(activeCue.endSec || duration).toFixed(1)}s`}
+            norm={duration > 0 ? (activeCue.endSec || duration) / duration : 1}
+            onChange={(u) => {
+              if (!duration) return;
+              const minEnd = Math.min(duration, activeCue.startSec + 0.05);
+              const sec = Number(Math.max(minEnd, u * duration).toFixed(2));
+              setTrimEnd(sec / duration);
+            }}
+          />
+          <RingKnob
+            label="SPEED"
+            valueLabel={`${activeCue.speed.toFixed(2)}×`}
+            norm={(activeCue.speed - 0.25) / 1.75}
             onChange={(u) => setPlaybackRate(Number((0.25 + u * 1.75).toFixed(2)))}
           />
         </>
@@ -1993,54 +2356,154 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
               />
             </div>
 
-            {/* Compact 8-Cue Pads Strip + Quick Actions */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--track)] pt-3">
-              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 flex-1 min-w-[260px]">
-                {cuePoints.map((sec, idx) => {
-                  const isActive = idx === activeCueIdx;
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      disabled={!hasSample}
-                      onClick={(e) => handleTriggerCue(idx, e)}
-                      className={`px-2 py-1.5 rounded-[2px] border text-left transition-colors cursor-pointer disabled:opacity-40 ${
-                        isActive
-                          ? 'bg-[var(--raised)] border-[var(--accent)] text-[var(--text)]'
-                          : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between text-[10px] font-mono-num font-bold">
-                        <span className="text-[var(--accent)]">{idx + 1}</span>
-                        <span className="text-[var(--dim)]">CUE</span>
-                      </div>
-                      <div className="font-mono-num text-xs font-bold mt-0.5">
-                        {hasSample ? `${sec.toFixed(2)}s` : '--.--'}
-                      </div>
-                    </button>
-                  );
-                })}
+            {/* Upgraded 8-Cue Pads Strip (Per-Cue Profile + Tap-Pause / Hold-Stop + Option B FX Lock) */}
+            <div className="flex flex-col gap-2 border-t border-[var(--track)] pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-num">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-bold text-[var(--accent)]">C{activeCueIdx + 1}</span>
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={() => setLoop((v) => !v)}
+                    aria-pressed={loop}
+                    className={`px-1.5 py-0.5 font-bold rounded-[2px] border cursor-pointer disabled:opacity-40 ${
+                      loop
+                        ? 'bg-[var(--text)] border-[var(--text)] text-[var(--bg)]'
+                        : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)]'
+                    }`}
+                  >
+                    {loop ? 'LOOP' : 'ONCE'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={() => setReversed((v) => !v)}
+                    aria-pressed={reversed}
+                    className={`px-1.5 py-0.5 font-bold rounded-[2px] border cursor-pointer disabled:opacity-40 ${
+                      reversed
+                        ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                        : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)]'
+                    }`}
+                  >
+                    {reversed ? 'REV' : 'FWD'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={() => {
+                      const nextMode: CueEngineMode = psParams.enabled
+                        ? 'normal'
+                        : grainMode
+                          ? 'stretch'
+                          : 'grain';
+                      setGrainMode(nextMode === 'grain');
+                      setPsParams((prev) => ({
+                        ...prev,
+                        enabled: nextMode === 'stretch',
+                        freeze: nextMode === 'stretch' ? prev.freeze : false,
+                      }));
+                    }}
+                    className="px-1.5 py-0.5 font-bold rounded-[2px] border bg-[var(--surface)] border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] cursor-pointer disabled:opacity-40"
+                    title="Cycle playback engine for this cue (Normal / Grain / PaulStretch)"
+                  >
+                    {psParams.enabled ? 'STRETCH' : grainMode ? 'GRAIN' : 'NORMAL'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={handleToggleActiveCueFxLock}
+                    aria-pressed={Boolean(cueProfiles[activeCueIdx]?.fxLock)}
+                    title="Option B: Lock & recall a custom FX snapshot (Filter/Delay/Rev/SL-2) on this cue"
+                    className={`px-1.5 py-0.5 font-bold rounded-[2px] border cursor-pointer disabled:opacity-40 ${
+                      cueProfiles[activeCueIdx]?.fxLock
+                        ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                        : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    FX {cueProfiles[activeCueIdx]?.fxLock ? 'LOCKED' : 'LOCK'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={handleDuplicateActiveCue}
+                    title="Duplicate active cue onto next pad"
+                    className="px-1.5 py-0.5 font-bold rounded-[2px] border bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)] cursor-pointer disabled:opacity-40"
+                  >
+                    DUP→
+                  </button>
+                </div>
+                <span className="text-[var(--dim)] hidden sm:inline">
+                  Tap: Play/Pause · Hold: Stop · Shift+Click: Mark
+                </span>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={!hasSample}
-                  onClick={handleAutoSliceTrim}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                >
-                  <Scissors className="w-3.5 h-3.5 text-[var(--accent)]" />
-                  Slice 8
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasSample}
-                  onClick={() => void handleExportWav()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Export WAV
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 flex-1 min-w-[260px]">
+                  {cueProfiles.map((cue, idx) => {
+                    const isActive = idx === activeCueIdx;
+                    const isPadPlaying =
+                      isPlaying && cuePlayState.cueIdx === idx && cuePlayState.mode === 'playing';
+                    const isPadPaused =
+                      !isPlaying && cuePlayState.cueIdx === idx && cuePlayState.mode === 'paused';
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={!hasSample}
+                        onPointerDown={(e) => handleCuePointerDown(idx, e)}
+                        onPointerUp={(e) => handleCuePointerUp(idx, e)}
+                        onPointerCancel={(e) => handleCuePointerUp(idx, e)}
+                        title={`Cue ${idx + 1}: ${cue.startSec.toFixed(2)}s–${(cue.endSec || duration).toFixed(2)}s @ ${cue.speed.toFixed(2)}× (Tap play/pause, hold stop)`}
+                        className={`px-2 py-1.5 rounded-[2px] border text-left transition-colors cursor-pointer select-none touch-none disabled:opacity-40 ${
+                          isPadPlaying
+                            ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                            : isPadPaused
+                              ? 'bg-[var(--raised)] border-[var(--accent)] border-dashed text-[var(--text)]'
+                              : isActive
+                                ? 'bg-[var(--raised)] border-[var(--accent)] text-[var(--text)]'
+                                : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-[10px] font-mono-num font-bold">
+                          <span className={isPadPlaying ? 'text-[var(--on-accent)]' : 'text-[var(--accent)]'}>
+                            C{idx + 1}
+                          </span>
+                          <span className={isPadPlaying ? 'text-[var(--on-accent)]/90' : 'text-[var(--dim)]'}>
+                            {isPadPlaying ? '▶' : isPadPaused ? '⏸' : hasSample ? `${cue.startSec.toFixed(1)}s` : '--'}
+                          </span>
+                        </div>
+                        <div
+                          className={`font-mono-num text-[9px] font-bold mt-0.5 truncate ${
+                            isPadPlaying ? 'text-[var(--on-accent)]' : 'text-[var(--dim)]'
+                          }`}
+                        >
+                          {hasSample ? formatCueCompactMeta(cue) : 'IDLE'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={handleAutoSliceTrim}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--surface)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  >
+                    <Scissors className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    Slice 8
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasSample}
+                    onClick={() => void handleExportWav()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export WAV
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2114,28 +2577,49 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
               {/* Left 8-Slot Cue Pad List (like SamplerUI::trackList) */}
               <div className="lg:col-span-3 flex flex-col gap-1.5">
-                {cuePoints.map((sec, i) => {
+                {cueProfiles.map((cue, i) => {
                   const sel = i === activeCueIdx;
+                  const isPadPlaying =
+                    isPlaying && cuePlayState.cueIdx === i && cuePlayState.mode === 'playing';
+                  const isPadPaused =
+                    !isPlaying && cuePlayState.cueIdx === i && cuePlayState.mode === 'paused';
                   return (
                     <button
                       key={i}
                       type="button"
                       disabled={!hasSample}
-                      onClick={(e) => handleTriggerCue(i, e)}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-[2px] border text-left cursor-pointer disabled:opacity-40 ${
-                        sel
-                          ? 'bg-[var(--raised)] border-[var(--accent)]'
-                          : 'bg-[var(--surface)] border-[var(--outline)] hover:border-[var(--accent)]'
+                      onPointerDown={(e) => handleCuePointerDown(i, e)}
+                      onPointerUp={(e) => handleCuePointerUp(i, e)}
+                      onPointerCancel={(e) => handleCuePointerUp(i, e)}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-[2px] border text-left cursor-pointer select-none touch-none disabled:opacity-40 ${
+                        isPadPlaying
+                          ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                          : isPadPaused
+                            ? 'bg-[var(--raised)] border-[var(--accent)] border-dashed'
+                            : sel
+                              ? 'bg-[var(--raised)] border-[var(--accent)]'
+                              : 'bg-[var(--surface)] border-[var(--outline)] hover:border-[var(--accent)]'
                       }`}
                     >
-                      <div className="flex items-center gap-2.5">
-                        <span className={`font-display text-base font-bold ${sel ? 'text-[var(--accent)]' : 'text-[var(--text)]'}`}>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`font-display text-base font-bold ${
+                            isPadPlaying ? 'text-[var(--on-accent)]' : sel ? 'text-[var(--accent)]' : 'text-[var(--text)]'
+                          }`}
+                        >
                           {i + 1}
                         </span>
-                        <span className="text-xs font-bold text-[var(--text)]">CUE PAD {i + 1}</span>
+                        <div className="flex flex-col min-w-0">
+                          <span className={`text-xs font-bold ${isPadPlaying ? 'text-[var(--on-accent)]' : 'text-[var(--text)]'}`}>
+                            CUE PAD {i + 1}
+                          </span>
+                          <span className={`text-[9px] font-mono-num ${isPadPlaying ? 'text-[var(--on-accent)]/90' : 'text-[var(--dim)]'}`}>
+                            {hasSample ? formatCueCompactMeta(cue) : '--'}
+                          </span>
+                        </div>
                       </div>
-                      <span className="text-xs font-mono-num text-[var(--dim)]">
-                        {hasSample ? `${sec.toFixed(2)}s` : '--.--'}
+                      <span className={`text-xs font-mono-num ${isPadPlaying ? 'text-[var(--on-accent)]' : 'text-[var(--dim)]'}`}>
+                        {isPadPlaying ? '▶' : isPadPaused ? '⏸' : hasSample ? `${cue.startSec.toFixed(2)}s` : '--.--'}
                       </span>
                     </button>
                   );
