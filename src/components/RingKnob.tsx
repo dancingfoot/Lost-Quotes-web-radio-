@@ -7,6 +7,7 @@ interface RingKnobProps {
   onChange: (nextNorm: number) => void;
   disabled?: boolean;
   step?: number;
+  size?: 'md' | 'sm';
 }
 
 const CX = 48;
@@ -34,10 +35,12 @@ export const RingKnob: React.FC<RingKnobProps> = ({
   onChange,
   disabled = false,
   step = 0.03,
+  size = 'md',
 }) => {
   const dragRef = useRef<{ startY: number; startNorm: number } | null>(null);
   const clamped = Math.max(0, Math.min(1, norm));
   const [px, py] = polarPt(R - 9, clamped);
+  const isSm = size === 'sm';
 
   return (
     <div
@@ -81,17 +84,24 @@ export const RingKnob: React.FC<RingKnobProps> = ({
           onChange(Math.max(0, Math.min(1, clamped - step)));
         }
       }}
-      className={`flex flex-col items-center select-none touch-none cursor-ns-resize rounded-[2px] py-1 px-1 focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
+      className={`flex flex-col items-center select-none touch-none cursor-ns-resize rounded-[2px] ${
+        isSm ? 'py-0.5 px-0.5' : 'py-1 px-1'
+      } focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
         disabled ? 'opacity-45 cursor-not-allowed' : ''
       }`}
     >
-      <svg width="96" height="88" viewBox="0 0 96 88" className="overflow-visible">
+      <svg
+        width={isSm ? 64 : 96}
+        height={isSm ? 58 : 88}
+        viewBox="0 0 96 88"
+        className="overflow-visible"
+      >
         {/* Track base arc */}
         <path
           d={buildArcPath(0, 1)}
           fill="none"
           stroke="var(--track)"
-          strokeWidth={4}
+          strokeWidth={isSm ? 5 : 4}
           strokeLinecap="round"
         />
         {/* Active orange value arc */}
@@ -100,7 +110,7 @@ export const RingKnob: React.FC<RingKnobProps> = ({
             d={buildArcPath(0, clamped)}
             fill="none"
             stroke="var(--accent)"
-            strokeWidth={5.5}
+            strokeWidth={isSm ? 6.5 : 5.5}
             strokeLinecap="round"
           />
         )}
@@ -111,16 +121,24 @@ export const RingKnob: React.FC<RingKnobProps> = ({
           x2={px}
           y2={py}
           stroke="var(--text)"
-          strokeWidth={4}
+          strokeWidth={isSm ? 4.5 : 4}
           strokeLinecap="round"
         />
-        <circle cx={CX} cy={CY} r={2.5} fill="var(--text)" />
+        <circle cx={CX} cy={CY} r={isSm ? 3 : 2.5} fill="var(--text)" />
       </svg>
 
-      <div className="text-base font-bold font-mono-num text-[var(--text)] leading-tight text-center truncate max-w-full mt-0.5">
+      <div
+        className={`font-bold font-mono-num text-[var(--text)] leading-tight text-center truncate max-w-full ${
+          isSm ? 'text-[11px] -mt-0.5' : 'text-base mt-0.5'
+        }`}
+      >
         {valueLabel}
       </div>
-      <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--dim)] leading-tight mt-0.5 text-center truncate max-w-full">
+      <div
+        className={`font-bold uppercase tracking-wider text-[var(--dim)] leading-tight mt-0.5 text-center truncate max-w-full ${
+          isSm ? 'text-[8px]' : 'text-[11px]'
+        }`}
+      >
         {label}
       </div>
     </div>

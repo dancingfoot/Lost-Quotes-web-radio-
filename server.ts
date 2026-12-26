@@ -353,6 +353,99 @@ function buildApp() {
         return;
       }
 
+      if (source === 'youtube') {
+        const ytRes = await fetch(
+          `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+          {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (!ytRes.ok) {
+          throw new Error(`YouTube search HTTP ${ytRes.status}`);
+        }
+        const html = await ytRes.text();
+        const match = html.match(/var ytInitialData = (\{.+?\});<\/script>/s);
+        if (!match) {
+          throw new Error('Could not parse YouTube search results');
+        }
+        const data = JSON.parse(match[1]) as {
+          contents?: {
+            twoColumnSearchResultsRenderer?: {
+              primaryContents?: {
+                sectionListRenderer?: {
+                  contents?: Array<{
+                    itemSectionRenderer?: {
+                      contents?: Array<{
+                        videoRenderer?: {
+                          videoId?: string;
+                          title?: { runs?: Array<{ text?: string }> };
+                          ownerText?: { runs?: Array<{ text?: string }> };
+                          lengthText?: { simpleText?: string };
+                          publishedTimeText?: { simpleText?: string };
+                          detailedMetadataSnippets?: Array<{
+                            snippetText?: { runs?: Array<{ text?: string }> };
+                          }>;
+                        };
+                      }>;
+                    };
+                  }>;
+                };
+              };
+            };
+          };
+        };
+        const sections =
+          data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer
+            ?.contents || [];
+        const seen = new Set<string>();
+        const items = [];
+        for (const sec of sections) {
+          const list = sec.itemSectionRenderer?.contents || [];
+          for (const entry of list) {
+            const v = entry.videoRenderer;
+            const videoId = String(v?.videoId || '').trim();
+            if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seen.has(videoId)) continue;
+            seen.add(videoId);
+            const title = (v?.title?.runs || []).map((r) => r.text || '').join('').trim();
+            if (!title) continue;
+            const channel = v?.ownerText?.runs?.[0]?.text || 'YouTube';
+            const lengthText = v?.lengthText?.simpleText || '';
+            const publishedText = v?.publishedTimeText?.simpleText || '';
+            const snippet =
+              v?.detailedMetadataSnippets?.[0]?.snippetText?.runs
+                ?.map((r) => r.text || '')
+                .join('')
+                .trim() || '';
+            items.push({
+              id: `yt-${videoId}`,
+              source: 'youtube' as const,
+              externalId: videoId,
+              title,
+              speaker: channel,
+              year: [lengthText, publishedText].filter(Boolean).join(' · '),
+              quoteText: snippet
+                ? snippet.slice(0, 180)
+                : 'YouTube video · preview & bookmark cue timestamps',
+              startSec: 0,
+              mediaType: 'video' as const,
+              thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              pageUrl: `https://www.youtube.com/watch?v=${videoId}`,
+            });
+            if (items.length >= 12) break;
+          }
+          if (items.length >= 12) break;
+        }
+        const payload = { items };
+        setCached(cacheKey, payload);
+        res.json(payload);
+        return;
+      }
+
       res.status(400).json({ error: 'Unsupported archive source' });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Archive search failed' });
@@ -468,6 +561,144 @@ function buildApp() {
       clearTimeout(timeout);
       if (!res.headersSent) res.status(502).end();
     }
+  });
+
+  // 4b. Live Multilingual Talk/News Radio Discovery (Radio Browser API proxy)
+  const RADIO_BROWSER_MIRRORS = [
+    'https://de1.api.radio-browser.info',
+    'https://nl1.api.radio-browser.info',
+    'https://at1.api.radio-browser.info',
+  ];
+  const COUNTRY_FALLBACK_COORDS: Record<string, [number, number, string]> = {
+    KR: [37.5665, 126.978, 'Seoul'],
+    CN: [39.9042, 116.4074, 'Beijing'],
+    TW: [25.033, 121.5654, 'Taipei'],
+    HK: [22.3193, 114.1694, 'Hong Kong'],
+    JP: [35.6762, 139.6503, 'Tokyo'],
+    IN: [28.6139, 77.209, 'New Delhi'],
+    TH: [13.7563, 100.5018, 'Bangkok'],
+    VN: [21.0278, 105.8342, 'Hanoi'],
+    ID: [-6.2088, 106.8456, 'Jakarta'],
+    PH: [14.5995, 120.9842, 'Manila'],
+    BD: [23.8103, 90.4125, 'Dhaka'],
+    MY: [3.139, 101.6869, 'Kuala Lumpur'],
+    PK: [24.8607, 67.0011, 'Karachi'],
+    LK: [6.9271, 79.8612, 'Colombo'],
+    SG: [1.3521, 103.8198, 'Singapore'],
+    IR: [35.6892, 51.389, 'Tehran'],
+    EG: [30.0444, 31.2357, 'Cairo'],
+    AE: [25.2048, 55.2708, 'Dubai'],
+    LB: [33.8938, 35.5018, 'Beirut'],
+    QA: [25.2854, 51.531, 'Doha'],
+    SA: [24.7136, 46.6753, 'Riyadh'],
+    MA: [33.5731, -7.5898, 'Casablanca'],
+    IT: [41.9028, 12.4964, 'Rome'],
+    RU: [55.7558, 37.6173, 'Moscow'],
+    KE: [-1.2921, 36.8219, 'Nairobi'],
+    TZ: [-6.7924, 39.2083, 'Dar es Salaam'],
+    NG: [6.5244, 3.3792, 'Lagos'],
+    ZA: [-26.2041, 28.0473, 'Johannesburg'],
+    PL: [52.2297, 21.0122, 'Warsaw'],
+    GR: [37.9838, 23.7275, 'Athens'],
+    NL: [52.3676, 4.9041, 'Amsterdam'],
+    IL: [31.7683, 35.2137, 'Jerusalem'],
+    UA: [50.4501, 30.5234, 'Kyiv'],
+    ES: [40.4168, -3.7038, 'Madrid'],
+    AR: [-34.6037, -58.3816, 'Buenos Aires'],
+    CO: [4.711, -74.0721, 'Bogotá'],
+    MX: [19.4326, -99.1332, 'Mexico City'],
+    BR: [-23.5505, -46.6333, 'São Paulo'],
+    PT: [38.7223, -9.1393, 'Lisbon'],
+    FR: [48.8566, 2.3522, 'Paris'],
+    DE: [52.52, 13.405, 'Berlin'],
+    TR: [41.0082, 28.9784, 'Istanbul'],
+    GB: [51.5072, -0.1276, 'London'],
+    US: [40.7128, -74.006, 'New York'],
+    AU: [-33.8688, 151.2093, 'Sydney'],
+    CA: [43.6532, -79.3832, 'Toronto'],
+  };
+
+  app.get('/api/radio-search', async (req, res) => {
+    const language = String(req.query.language || '').trim().toLowerCase().slice(0, 40);
+    const query = String(req.query.q || '').trim().slice(0, 80);
+    const rawTag = String(req.query.tag || 'talk').trim().toLowerCase();
+    const tag = ['talk', 'news', 'public radio', 'culture', ''].includes(rawTag) ? rawTag : 'talk';
+    const limit = Math.min(40, Math.max(5, Number(req.query.limit) || 24));
+
+    const params = new URLSearchParams({
+      hidebroken: 'true',
+      order: 'clickcount',
+      reverse: 'true',
+      limit: String(limit * 2),
+    });
+    if (language && language !== 'all') params.set('language', language);
+    if (tag) params.set('tag', tag);
+    if (query) params.set('name', query);
+
+    let lastErr = 'Radio directory unavailable';
+    for (const mirror of RADIO_BROWSER_MIRRORS) {
+      try {
+        const upstream = await fetch(`${mirror}/json/stations/search?${params.toString()}`, {
+          headers: { 'User-Agent': USER_AGENT },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!upstream.ok) {
+          lastErr = `Directory HTTP ${upstream.status}`;
+          continue;
+        }
+        const rows = (await upstream.json()) as Array<Record<string, unknown>>;
+        const seen = new Set<string>();
+        const stations = [];
+        for (const s of rows) {
+          if (stations.length >= limit) break;
+          const url = String(s.url_resolved || s.url || '').trim();
+          if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) continue;
+          if (s.hls === 1 || /\.m3u8(\?|$)/i.test(url) || /token=|rj-tok=|hash=/i.test(url)) continue;
+          if (seen.has(url)) continue;
+          const codec = String(s.codec || '');
+          if (codec && !/mp3|aac|ogg/i.test(codec)) continue;
+          if (s.lastcheckok === 0) continue;
+          seen.add(url);
+
+          const cc = String(s.countrycode || '').toUpperCase().slice(0, 2);
+          const fb = COUNTRY_FALLBACK_COORDS[cc];
+          const rawLat = typeof s.geo_lat === 'number' && Math.abs(s.geo_lat) > 0.01 ? s.geo_lat : fb?.[0];
+          const rawLon = typeof s.geo_long === 'number' && Math.abs(s.geo_long) > 0.01 ? s.geo_long : fb?.[1];
+          const lat = typeof rawLat === 'number' ? Number(rawLat.toFixed(4)) : 20;
+          const lon = typeof rawLon === 'number' ? Number(rawLon.toFixed(4)) : 0;
+
+          const title = String(s.name || '').replace(/\s+/g, ' ').trim().slice(0, 56);
+          if (!title) continue;
+          const country = String(s.country || cc || 'Global').trim().slice(0, 40);
+          const city = String(s.state || fb?.[2] || country).trim().slice(0, 32);
+          const rawLang = String(s.language || language || 'Global')
+            .split(',')[0]
+            .trim();
+          const langLabel = rawLang
+            ? rawLang.charAt(0).toUpperCase() + rawLang.slice(1)
+            : 'Global';
+
+          stations.push({
+            id: `rb-${String(s.stationuuid || stations.length).slice(0, 12)}`,
+            catalogIndex: 1000 + stations.length,
+            title,
+            city,
+            countryCode: cc || 'UN',
+            country,
+            language: langLabel,
+            kbps: Number(s.bitrate) > 0 ? Number(s.bitrate) : 96,
+            url,
+            lat,
+            lon,
+          });
+        }
+        res.json({ stations });
+        return;
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : 'Radio directory request failed';
+      }
+    }
+    res.status(502).json({ error: lastErr, stations: [] });
   });
 
   // 5. Raw media proxy with Range support for <video> and Web Sample Editor decoding (strict allowlist)

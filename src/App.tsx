@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Fm1Emulator, type Fm1EmulatorHandle } from './components/Fm1Emulator';
 import { SourceStudioTabs, type SourceTab } from './components/SourceStudioTabs';
 import {
   WebSampleEditor,
   type LiveMediaSourceKind,
+  type LiveRecStatus,
   type WebSampleEditorHandle,
 } from './components/WebSampleEditor';
 import { ManualSection } from './components/ManualSection';
@@ -20,6 +21,15 @@ export default function App() {
   const [audioContext, setAudioContext] = useState<AudioContext | null>(null);
   const [outputDeviceId, setOutputDeviceId] = useState('');
   const [sourceTab, setSourceTab] = useState<SourceTab>('quotes');
+  const [liveRecStatus, setLiveRecStatus] = useState<LiveRecStatus>({
+    mode: null,
+    elapsedSec: 0,
+    error: '',
+    getAnalyser: () => null,
+  });
+  const handleLiveRecStatusChange = useCallback((status: LiveRecStatus) => {
+    setLiveRecStatus(status);
+  }, []);
 
   // Shared Ableton Link Session (synced between Web Editor & FM-1 Firmware + BroadcastChannel peers)
   const [linkEnabled, setLinkEnabled] = useState(true);
@@ -138,9 +148,23 @@ export default function App() {
 
   const audioCtxRef = useRef<AudioContext | null>(null);
 
+  const outputDeviceIdRef = useRef(outputDeviceId);
+  outputDeviceIdRef.current = outputDeviceId;
+  const supportsOutputRouting =
+    typeof AudioContext !== 'undefined' &&
+    typeof (AudioContext.prototype as { setSinkId?: unknown }).setSinkId === 'function';
+
   const ensureAudioContext = async (): Promise<AudioContext> => {
     if (!audioCtxRef.current) {
       const ac = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' });
+      const sinkAc = ac as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+      if (outputDeviceIdRef.current && typeof sinkAc.setSinkId === 'function') {
+        try {
+          await sinkAc.setSinkId(outputDeviceIdRef.current);
+        } catch {
+          // Device may have been unplugged; fall back to default output
+        }
+      }
       audioCtxRef.current = ac;
       setAudioContext(ac);
     }
@@ -177,15 +201,9 @@ export default function App() {
     autoAttach = true
   ) => {
     liveMediaRefs.current[kind] = { el, label };
-    if (autoAttach && editorRef.current?.isLiveInputEnabled()) {
-      void editorRef.current.attachLiveMediaElement(el, kind, label);
+    if (autoAttach && el) {
+      void editorRef.current?.attachLiveMediaElement(el, kind, label);
     }
-  };
-
-  const handleSyncLiveMediaElements = () => {
-    const { video, radio } = liveMediaRefs.current;
-    void editorRef.current?.attachLiveMediaElement(video.el, 'video', video.label);
-    void editorRef.current?.attachLiveMediaElement(radio.el, 'radio', radio.label);
   };
 
   const jumpToSourceTab = (tab: SourceTab) => {
@@ -307,20 +325,12 @@ export default function App() {
         </div>
       </header>
 
-      <main id="top" className="max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-8 flex-1">
-        {/* Primary Visual Anchor: ferluht/fm1-sampler Cassette Deck & Edit View */}
-        <section className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-baseline justify-between gap-3">
-            <h1
-              className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text)]"
-              style={{ textWrap: 'balance' }}
-            >
-              Tape Deck &amp; 8-Cue Quote Sampler
-            </h1>
-            <p className="text-xs font-mono-num text-[var(--dim)]">
-              Archive Quotes · Talk Radio Globe · USB Audio I/O · FM-1 Companion
-            </p>
-          </div>
+      <main id="top" className="max-w-[1280px] w-full mx-auto px-3 sm:px-6 py-2 flex flex-col gap-5 flex-1">
+        {/* Primary Visual Anchor: Cassette Deck & 8-Cue Quote Sampler */}
+        <section className="flex flex-col gap-1.5">
+          <h1 className="sr-only">
+            Tape Deck &amp; 8-Cue Quote Sampler
+          </h1>
 
           <WebSampleEditor
             ref={editorRef}
@@ -330,12 +340,12 @@ export default function App() {
             onToggleTheme={() => setThemeLight((v) => !v)}
             onJumpToMic={() => jumpToSourceTab('input')}
             onJumpToArchive={() => jumpToSourceTab('quotes')}
-            onSyncLiveMediaElements={handleSyncLiveMediaElements}
+            onLiveRecStatusChange={handleLiveRecStatusChange}
             {...linkShared}
           />
         </section>
 
-        {/* Source Browser: Archive Quotes, Talk Radio Globe, USB Audio In */}
+        {/* Source Browser: Archive Quotes, Talk Radio Globe, USB Audio In, Browser / Tab Rec */}
         <SourceStudioTabs
           activeTab={sourceTab}
           onTabChange={setSourceTab}
@@ -346,6 +356,41 @@ export default function App() {
             document.getElementById('web-editor')?.scrollIntoView({ behavior: 'smooth' });
             void editorRef.current?.captureStreamUrl(url, label, secs);
           }}
+          onSendVideoCuesToDeck={(mediaUrl, title, cues) => {
+            document.getElementById('web-editor')?.scrollIntoView({ behavior: 'smooth' });
+            const valid = cues
+              .map((ts) => (typeof ts === 'number' && Number.isFinite(ts) && ts >= 0 ? ts : null))
+              .filter((ts): ts is number => ts !== null);
+            if (valid.length === 0) return;
+
+            const sorted = [...valid].sort((a, b) => a - b);
+            const minTs = sorted[0];
+            const maxTs = sorted[sorted.length - 1];
+            const span = maxTs - minTs;
+
+            if (span <= 39) {
+              const dur = Math.max(8, Math.min(45, Math.ceil(span + 6)));
+              const mp3 = `/api/media-mp3?url=${encodeURIComponent(mediaUrl)}&start=${Math.floor(minTs)}&dur=${dur}`;
+              const placements = valid.map((ts) => ({ startSec: Math.max(0, ts - Math.floor(minTs)) }));
+              void editorRef.current?.captureStreamUrl(mp3, `${title} (${valid.length} cues)`, dur, placements);
+            } else {
+              const clips = valid.slice(0, 8).map((ts) => ({
+                url: `/api/media-mp3?url=${encodeURIComponent(mediaUrl)}&start=${Math.floor(ts)}&dur=5`,
+              }));
+              void editorRef.current?.captureMultipleClipsToDeck(
+                clips,
+                `${title} (${clips.length} cues)`
+              );
+            }
+          }}
+          onSendYoutubeCuesToDeck={(videoId, title, cues) => {
+            document.getElementById('web-editor')?.scrollIntoView({ behavior: 'smooth' });
+            const valid = cues
+              .map((ts) => (typeof ts === 'number' && Number.isFinite(ts) && ts >= 0 ? ts : null))
+              .filter((ts): ts is number => ts !== null);
+            if (valid.length === 0) return;
+            editorRef.current?.loadYoutubeCues(videoId, title, valid);
+          }}
           onCaptureAudioBufferToEditor={(buf, label) => {
             document.getElementById('web-editor')?.scrollIntoView({ behavior: 'smooth' });
             editorRef.current?.loadBuffer(buf, label);
@@ -354,7 +399,22 @@ export default function App() {
           ensureAudioContext={ensureAudioContext}
           outputDeviceId={outputDeviceId}
           onOutputDeviceChange={(id) => void handleOutputDeviceChange(id)}
+          supportsOutputRouting={supportsOutputRouting}
           onLiveMediaElementChange={handleLiveMediaElementChange}
+          liveRecStatus={liveRecStatus}
+          onStartMixRecord={() => {
+            void editorRef.current?.startMixRecord();
+          }}
+          onStartTabRecord={() => {
+            void editorRef.current?.startTabRecord();
+          }}
+          onStopLiveRecord={() => {
+            editorRef.current?.stopLiveRecord();
+          }}
+          onToggleMicPassthrough={(deviceId) => {
+            document.getElementById('web-editor')?.scrollIntoView({ behavior: 'smooth' });
+            void editorRef.current?.togglePassMic(deviceId);
+          }}
         />
 
         {/* Separate Instrument & Accompaniment Unit */}

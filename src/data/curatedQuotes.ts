@@ -1,5 +1,5 @@
 export type QuoteCategory = 'political' | 'movies' | 'cosmos';
-export type ArchiveSource = 'archive' | 'nasa' | 'wikimedia' | 'librivox';
+export type ArchiveSource = 'archive' | 'nasa' | 'wikimedia' | 'librivox' | 'youtube';
 
 export interface QuoteItem {
   id: string;

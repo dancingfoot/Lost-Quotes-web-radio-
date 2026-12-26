@@ -4,9 +4,11 @@ import {
   Film,
   Globe,
   Mic,
+  Monitor,
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Search,
   Shuffle,
   Sparkles,
@@ -16,7 +18,7 @@ import {
   Volume2,
   Waves,
 } from 'lucide-react';
-import { TALK_STATIONS, type TalkStation } from '../data/talkStations';
+import { ASIAN_LANGUAGES, TALK_STATIONS, type TalkStation } from '../data/talkStations';
 import {
   CURATED_QUOTES,
   type ArchiveSource,
@@ -24,8 +26,9 @@ import {
   type QuoteItem,
 } from '../data/curatedQuotes';
 import { TalkGlobe } from './TalkGlobe';
+import type { LiveRecStatus } from './WebSampleEditor';
 
-export type SourceTab = 'quotes' | 'talk' | 'input';
+export type SourceTab = 'quotes' | 'talk' | 'input' | 'capture';
 type ProviderTab = 'curated' | 'favorites' | ArchiveSource;
 
 interface SourceStudioTabsProps {
@@ -35,22 +38,31 @@ interface SourceStudioTabsProps {
   fm1Active: boolean;
   onTuneFm1Stream: (streamUrl: string, label: string) => void;
   onCaptureStreamToEditor: (streamUrl: string, label: string, durationSec?: number) => void;
+  onSendVideoCuesToDeck?: (mediaUrl: string, title: string, cues: (number | null)[]) => void;
+  onSendYoutubeCuesToDeck?: (videoId: string, title: string, cues: (number | null)[]) => void;
   onCaptureAudioBufferToEditor: (buffer: AudioBuffer, label: string) => void;
   audioContext: AudioContext | null;
   ensureAudioContext: () => Promise<AudioContext>;
   outputDeviceId: string;
   onOutputDeviceChange: (deviceId: string) => void;
+  supportsOutputRouting?: boolean;
   onLiveMediaElementChange?: (
     kind: 'video' | 'radio',
     el: HTMLMediaElement | null,
     label: string,
     autoAttach?: boolean
   ) => void;
+  liveRecStatus?: LiveRecStatus;
+  onStartMixRecord?: () => void;
+  onStartTabRecord?: () => void;
+  onStopLiveRecord?: () => void;
+  onToggleMicPassthrough?: (deviceId?: string) => void;
 }
 
 const PROVIDER_TABS: Array<{ id: ProviderTab; label: string; defaultQuery: string }> = [
   { id: 'curated', label: 'Curated Quotes', defaultQuery: '' },
   { id: 'favorites', label: '★ Favorites', defaultQuery: '' },
+  { id: 'youtube', label: 'YouTube', defaultQuery: 'historic speech' },
   { id: 'archive', label: 'Internet Archive', defaultQuery: 'kennedy speech' },
   { id: 'nasa', label: 'NASA Media', defaultQuery: 'apollo 11' },
   { id: 'wikimedia', label: 'Wikimedia', defaultQuery: 'speech' },
@@ -78,13 +90,89 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   fm1Active,
   onTuneFm1Stream,
   onCaptureStreamToEditor,
+  onSendVideoCuesToDeck,
+  onSendYoutubeCuesToDeck,
   onCaptureAudioBufferToEditor,
   audioContext,
   ensureAudioContext,
   outputDeviceId,
   onOutputDeviceChange,
+  supportsOutputRouting = false,
   onLiveMediaElementChange,
+  liveRecStatus,
+  onStartMixRecord,
+  onStartTabRecord,
+  onStopLiveRecord,
+  onToggleMicPassthrough,
 }) => {
+  const captureMeterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveRecStatusRef = useRef(liveRecStatus);
+  liveRecStatusRef.current = liveRecStatus;
+
+  useEffect(() => {
+    if (activeTab !== 'capture') return;
+    let raf = 0;
+    const draw = () => {
+      const canvas = captureMeterCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const w = canvas.width;
+          const h = canvas.height;
+          const styles = getComputedStyle(document.documentElement);
+          const colBg = styles.getPropertyValue('--bg').trim() || '#000';
+          const colTrack = styles.getPropertyValue('--track').trim() || '#333';
+          const colAccent = styles.getPropertyValue('--accent').trim() || '#f26522';
+          const colDim = styles.getPropertyValue('--dim').trim() || '#888';
+
+          ctx.fillStyle = colBg;
+          ctx.fillRect(0, 0, w, h);
+
+          const status = liveRecStatusRef.current;
+          const analyser = status?.mode ? status.getAnalyser() : null;
+          if (analyser) {
+            const buf = new Uint8Array(analyser.frequencyBinCount);
+            analyser.getByteTimeDomainData(buf);
+            let peak = 0;
+            ctx.strokeStyle = colAccent;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i] - 128) / 128;
+              const av = Math.abs(v);
+              if (av > peak) peak = av;
+              const x = (i / (buf.length - 1)) * w;
+              const y = h / 2 + v * (h * 0.42);
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+
+            const barW = Math.min(1, peak * 1.8) * w;
+            ctx.fillStyle = colAccent;
+            ctx.globalAlpha = 0.28;
+            ctx.fillRect(0, h - 8, barW, 8);
+            ctx.globalAlpha = 1;
+          } else {
+            ctx.strokeStyle = colTrack;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(0, h / 2);
+            ctx.lineTo(w, h / 2);
+            ctx.stroke();
+            ctx.fillStyle = colDim;
+            ctx.font = '600 11px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText('PRESS REC TAB OR REC MIX TO MONITOR & CAPTURE', w / 2, h / 2 - 10);
+          }
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [activeTab]);
+
   // --- Tab 1: Archive & Video Quotes ---
   const [providerTab, setProviderTab] = useState<ProviderTab>('curated');
   const [quoteCategory, setQuoteCategory] = useState<'all' | QuoteCategory>('all');
@@ -134,6 +222,9 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   const [resolvingMedia, setResolvingMedia] = useState(false);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [currentMediaTime, setCurrentMediaTime] = useState(0);
+  const [ytEmbedStart, setYtEmbedStart] = useState(0);
+  const [ytEmbedAutoplay, setYtEmbedAutoplay] = useState(false);
+  const [ytEmbedSeq, setYtEmbedSeq] = useState(0);
 
   const [cuePoints, setCuePoints] = useState<(number | null)[]>(() => {
     try {
@@ -219,6 +310,13 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   };
 
   const jumpToTimestamp = (sec: number, autoPlay = true) => {
+    if (selectedQuote.source === 'youtube') {
+      setYtEmbedStart(Math.max(0, Math.floor(sec)));
+      setYtEmbedAutoplay(autoPlay);
+      setYtEmbedSeq((n) => n + 1);
+      setCurrentMediaTime(Math.max(0, sec));
+      return;
+    }
     const el = getActiveMediaEl();
     if (!el) return;
     if (el.readyState >= 1) {
@@ -237,6 +335,13 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
     setCurrentMediaTime(item.startSec || 0);
     pendingSeekRef.current = item.startSec > 0 ? item.startSec : 0;
     applyInitialCuesForQuote(item, 0);
+
+    if (item.source === 'youtube') {
+      setYtEmbedStart(Math.max(0, Math.floor(item.startSec || 0)));
+      setYtEmbedAutoplay(autoPlay);
+      setYtEmbedSeq((n) => n + 1);
+      return;
+    }
 
     let resolvedVideo = item.videoUrl;
     let resolvedAudio = item.audioUrl;
@@ -379,22 +484,94 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
 
   // --- Tab 2: Talk Radio + Globe ---
   const [talkQuery, setTalkQuery] = useState('');
+  const [talkLanguage, setTalkLanguage] = useState('All');
+  const [liveStations, setLiveStations] = useState<TalkStation[]>([]);
+  const [searchingLiveRadio, setSearchingLiveRadio] = useState(false);
+  const [liveRadioError, setLiveRadioError] = useState('');
   const [selectedStation, setSelectedStation] = useState<TalkStation>(TALK_STATIONS[3]);
   const [selectionSeq, setSelectionSeq] = useState(0);
   const [autoOrbit, setAutoOrbit] = useState(false);
   const [previewStationId, setPreviewStationId] = useState<string | null>(null);
   const radioPreviewRef = useRef<HTMLAudioElement | null>(null);
 
-  const filteredTalk = TALK_STATIONS.filter((st) => {
+  const allTalkStations = React.useMemo(() => {
+    const seen = new Set<string>();
+    const combined: TalkStation[] = [];
+    for (const st of [...TALK_STATIONS, ...liveStations]) {
+      if (seen.has(st.url)) continue;
+      seen.add(st.url);
+      combined.push(st);
+    }
+    return combined;
+  }, [liveStations]);
+
+  const availableLanguages = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const st of allTalkStations) {
+      if (st.language) set.add(st.language);
+    }
+    return Array.from(set).sort();
+  }, [allTalkStations]);
+
+  const filteredTalk = allTalkStations.filter((st) => {
+    if (talkLanguage === 'Asian') {
+      if (!st.language || !ASIAN_LANGUAGES.has(st.language)) return false;
+    } else if (talkLanguage !== 'All') {
+      if ((st.language || '').toLowerCase() !== talkLanguage.toLowerCase()) return false;
+    }
     const q = talkQuery.trim().toLowerCase();
     if (!q) return true;
     return (
       st.title.toLowerCase().includes(q) ||
       st.city.toLowerCase().includes(q) ||
       st.country.toLowerCase().includes(q) ||
-      st.countryCode.toLowerCase().includes(q)
+      st.countryCode.toLowerCase().includes(q) ||
+      (st.language || '').toLowerCase().includes(q)
     );
   });
+
+  const handleSearchLiveRadio = async () => {
+    setSearchingLiveRadio(true);
+    setLiveRadioError('');
+    try {
+      const langParam =
+        talkLanguage === 'All' || talkLanguage === 'Asian' ? '' : talkLanguage.toLowerCase();
+      const params = new URLSearchParams({
+        tag: 'talk',
+        limit: '24',
+      });
+      if (langParam) params.set('language', langParam);
+      if (talkQuery.trim()) params.set('q', talkQuery.trim());
+      const res = await fetch(`/api/radio-search?${params.toString()}`);
+      const data = (await res.json()) as { stations?: TalkStation[]; error?: string };
+      if (!res.ok) {
+        setLiveRadioError(data.error || 'Could not search live directory.');
+        return;
+      }
+      const incoming = data.stations || [];
+      if (incoming.length === 0) {
+        setLiveRadioError('No live streams found for that filter. Try another language or term.');
+        return;
+      }
+      setLiveStations((prev) => {
+        const seen = new Set(prev.map((p) => p.url));
+        const next = [...prev];
+        for (const s of incoming) {
+          if (!seen.has(s.url)) {
+            seen.add(s.url);
+            next.unshift(s);
+          }
+        }
+        return next.slice(0, 80);
+      });
+      setSelectedStation(incoming[0]);
+      setSelectionSeq((n) => n + 1);
+    } catch {
+      setLiveRadioError('Network error searching live radio directory.');
+    } finally {
+      setSearchingLiveRadio(false);
+    }
+  };
 
   const handleSelectTalk = (st: TalkStation, sendToFm1 = true) => {
     setSelectedStation(st);
@@ -406,8 +583,9 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   };
 
   const handleRandomTalk = () => {
-    const pool = TALK_STATIONS.filter((s) => s.id !== selectedStation.id);
-    const pick = pool[Math.floor(Math.random() * pool.length)] || TALK_STATIONS[0];
+    const sourcePool = filteredTalk.length > 1 ? filteredTalk : allTalkStations;
+    const pool = sourcePool.filter((s) => s.id !== selectedStation.id);
+    const pick = pool[Math.floor(Math.random() * pool.length)] || allTalkStations[0];
     handleSelectTalk(pick, true);
   };
 
@@ -427,7 +605,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   };
 
   useEffect(() => {
-    if (activeTab !== 'quotes') {
+    if (activeTab !== 'quotes' || selectedQuote.source === 'youtube') {
       onLiveMediaElementChange?.('video', null, '', false);
       return;
     }
@@ -436,8 +614,8 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
       : selectedQuote.audioUrl
       ? quoteAudioRef.current
       : null;
-    onLiveMediaElementChange?.('video', el, el ? selectedQuote.title : '', true);
-  }, [activeTab, selectedQuote.id, selectedQuote.videoUrl, selectedQuote.audioUrl, selectedQuote.title]);
+    onLiveMediaElementChange?.('video', el, el ? selectedQuote.title : '', false);
+  }, [activeTab, selectedQuote.id, selectedQuote.source, selectedQuote.videoUrl, selectedQuote.audioUrl, selectedQuote.title]);
 
   useEffect(() => {
     if (activeTab !== 'talk') {
@@ -445,7 +623,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
       return;
     }
     const el = radioPreviewRef.current;
-    onLiveMediaElementChange?.('radio', el, `${selectedStation.title} (${selectedStation.city})`, true);
+    onLiveMediaElementChange?.('radio', el, `${selectedStation.title} (${selectedStation.city})`, false);
   }, [activeTab, selectedStation.id, selectedStation.title, selectedStation.city]);
 
   // --- Tab 3: USB & Audio Input ---
@@ -646,7 +824,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
     >
       {/* Top Library Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--outline)] bg-[var(--surface)]">
-        <div className="flex items-center gap-1 p-0.5 bg-[var(--bg)] border border-[var(--outline)] rounded-[2px]">
+        <div className="flex flex-wrap items-center gap-1 p-0.5 bg-[var(--bg)] border border-[var(--outline)] rounded-[2px]">
           <button
             type="button"
             onClick={() => onTabChange('quotes')}
@@ -683,12 +861,31 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
             <Mic className="w-3.5 h-3.5" />
             USB Audio In
           </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('capture')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-bold rounded-[2px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'capture'
+                ? 'bg-[var(--accent)] text-[var(--on-accent)]'
+                : 'text-[var(--dim)] hover:text-[var(--text)]'
+            }`}
+          >
+            <Monitor className="w-3.5 h-3.5" />
+            Browser / Tab Rec
+            {liveRecStatus?.mode && (
+              <span className="w-2 h-2 rounded-full bg-current animate-pulse" aria-hidden="true" />
+            )}
+          </button>
         </div>
 
         <span className="text-xs text-[var(--dim)] font-mono-num whitespace-nowrap">
           {activeTab === 'quotes' && `${visibleQuotes.length} items · 8-cue quote browser`}
           {activeTab === 'talk' && `${TALK_STATIONS.length} Talk-tagged stations`}
           {activeTab === 'input' && (inputActive ? 'Live input active' : 'Hardware audio bridge')}
+          {activeTab === 'capture' &&
+            (liveRecStatus?.mode
+              ? `Recording ${liveRecStatus.mode === 'tab' ? 'tab' : 'mix'} · ${formatTime(liveRecStatus.elapsedSec)}`
+              : 'Real-time stereo PCM capture')}
         </span>
       </div>
 
@@ -803,25 +1000,35 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                       active ? 'bg-[var(--raised)]' : 'hover:bg-[var(--bg)]'
                     }`}
                   >
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span
-                          className={`text-sm font-bold truncate ${
-                            active ? 'text-[var(--accent)]' : 'text-[var(--text)]'
-                          }`}
-                        >
-                          {item.title}
-                        </span>
-                        <span className="text-[11px] font-mono-num text-[var(--dim)] shrink-0">
-                          {item.source.toUpperCase()}
-                          {item.startSec > 0 ? ` · @${formatTime(item.startSec)}` : ''}
-                        </span>
+                    <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                      {item.source === 'youtube' && item.thumbnailUrl && (
+                        <img
+                          src={item.thumbnailUrl}
+                          alt=""
+                          loading="lazy"
+                          className="w-16 h-10 object-cover rounded-[2px] border border-[var(--outline)] shrink-0 mt-0.5 bg-black"
+                        />
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span
+                            className={`text-sm font-bold truncate ${
+                              active ? 'text-[var(--accent)]' : 'text-[var(--text)]'
+                            }`}
+                          >
+                            {item.title}
+                          </span>
+                          <span className="text-[11px] font-mono-num text-[var(--dim)] shrink-0">
+                            {item.source.toUpperCase()}
+                            {item.startSec > 0 ? ` · @${formatTime(item.startSec)}` : ''}
+                          </span>
+                        </div>
+                        <div className="text-xs text-[var(--dim)] mt-0.5 truncate">
+                          {item.speaker}
+                          {item.year ? ` · ${item.year}` : ''}
+                        </div>
+                        <p className="text-xs text-[var(--text)] mt-1 line-clamp-2 italic">&quot;{item.quoteText}&quot;</p>
                       </div>
-                      <div className="text-xs text-[var(--dim)] mt-0.5 truncate">
-                        {item.speaker}
-                        {item.year ? ` · ${item.year}` : ''}
-                      </div>
-                      <p className="text-xs text-[var(--text)] mt-1 line-clamp-2 italic">&quot;{item.quoteText}&quot;</p>
                     </div>
                     <button
                       type="button"
@@ -849,7 +1056,16 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
             {/* Active Video / Audio Player + 8 Cue Points */}
             <div className="lg:col-span-7 bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] p-3.5 flex flex-col gap-3">
               <div className="aspect-video w-full bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] overflow-hidden flex items-center justify-center relative">
-                {resolvingMedia ? (
+                {selectedQuote.source === 'youtube' ? (
+                  <iframe
+                    key={`${selectedQuote.externalId}-${ytEmbedSeq}`}
+                    src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(selectedQuote.externalId)}?start=${ytEmbedStart}&autoplay=${ytEmbedAutoplay ? 1 : 0}&rel=0`}
+                    title={selectedQuote.title}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    className="w-full h-full border-0 bg-black"
+                  />
+                ) : resolvingMedia ? (
                   <div className="text-xs text-[var(--dim)]">Resolving archive media stream...</div>
                 ) : selectedQuote.videoUrl ? (
                   <video
@@ -971,6 +1187,35 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                       className="p-1 rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)] cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        (selectedQuote.source === 'youtube' ? !selectedQuote.externalId : !activeMediaUrl) ||
+                        resolvingMedia ||
+                        cuePoints.every((c) => c === null)
+                      }
+                      onClick={() => {
+                        if (selectedQuote.source === 'youtube') {
+                          onSendYoutubeCuesToDeck?.(
+                            selectedQuote.externalId,
+                            selectedQuote.title,
+                            cuePoints
+                          );
+                          return;
+                        }
+                        if (!activeMediaUrl) return;
+                        onSendVideoCuesToDeck?.(activeMediaUrl, selectedQuote.title, cuePoints);
+                      }}
+                      title="Send all marked cue points onto the Tape Deck pads 1–8"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                    >
+                      Send{' '}
+                      {(() => {
+                        const count = cuePoints.filter((c) => c !== null).length;
+                        return count > 0 ? `${count} Cues` : 'Cues';
+                      })()}{' '}
+                      to Deck
                     </button>
                   </div>
                 </div>
@@ -1102,40 +1347,48 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
               </div>
 
               {/* Capture & Accompaniment Actions */}
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={!activeMediaUrl || resolvingMedia}
-                  onClick={() => {
-                    if (!activeMediaUrl) return;
-                    const mp3 = `/api/media-mp3?url=${encodeURIComponent(activeMediaUrl)}&start=${Math.floor(
-                      activeCueStartSec
-                    )}&dur=12`;
-                    onCaptureStreamToEditor(
-                      mp3,
-                      `${selectedQuote.title} @ ${formatTime(activeCueStartSec)}`,
-                      12
-                    );
-                  }}
-                  className="px-3.5 py-2 text-xs font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  Load Cue {activeCueIdx + 1} ({formatTime(activeCueStartSec)}) to Tape Deck
-                </button>
-                <button
-                  type="button"
-                  disabled={!fm1Active || !activeMediaUrl || resolvingMedia}
-                  onClick={() => {
-                    if (!activeMediaUrl) return;
-                    const mp3 = `/api/media-mp3?url=${encodeURIComponent(activeMediaUrl)}&start=${Math.floor(
-                      activeCueStartSec
-                    )}`;
-                    onTuneFm1Stream(mp3, `${selectedQuote.title} @ ${formatTime(activeCueStartSec)}`);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
-                  {fm1Active ? 'Send Cue to FM-1 Drone' : 'Switch on FM-1 to Send'}
-                </button>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {selectedQuote.source === 'youtube' ? (
+                  <div className="text-xs text-[var(--dim)] bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] px-3 py-2 w-full">
+                    YouTube preview &amp; cue bookmarking active — click any cue pad or adjust seconds above to jump inside the video. To sample audio directly onto the Tape Deck, use <strong className="text-[var(--text)]">Internet Archive, NASA, Wikimedia, or LibriVox</strong>.
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!activeMediaUrl || resolvingMedia}
+                      onClick={() => {
+                        if (!activeMediaUrl) return;
+                        const mp3 = `/api/media-mp3?url=${encodeURIComponent(activeMediaUrl)}&start=${Math.floor(
+                          activeCueStartSec
+                        )}&dur=12`;
+                        onCaptureStreamToEditor(
+                          mp3,
+                          `${selectedQuote.title} @ ${formatTime(activeCueStartSec)}`,
+                          12
+                        );
+                      }}
+                      className="px-3.5 py-2 text-xs font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Load Cue {activeCueIdx + 1} ({formatTime(activeCueStartSec)}) to Tape Deck
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!fm1Active || !activeMediaUrl || resolvingMedia}
+                      onClick={() => {
+                        if (!activeMediaUrl) return;
+                        const mp3 = `/api/media-mp3?url=${encodeURIComponent(activeMediaUrl)}&start=${Math.floor(
+                          activeCueStartSec
+                        )}`;
+                        onTuneFm1Stream(mp3, `${selectedQuote.title} @ ${formatTime(activeCueStartSec)}`);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      {fm1Active ? 'Send Cue to FM-1 Drone' : 'Switch on FM-1 to Send'}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1171,7 +1424,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
             </div>
 
             <TalkGlobe
-              stations={TALK_STATIONS}
+              stations={filteredTalk.length > 0 ? filteredTalk : allTalkStations}
               activeStation={selectedStation}
               selectionSeq={selectionSeq}
               onSelectStation={(st) => handleSelectTalk(st, true)}
@@ -1183,7 +1436,8 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
               <div>
                 <div className="text-sm font-bold text-[var(--text)] truncate">{selectedStation.title}</div>
                 <div className="text-xs text-[var(--dim)] font-mono-num">
-                  {selectedStation.city}, {selectedStation.country} · {selectedStation.kbps} kbps MP3
+                  {selectedStation.city}, {selectedStation.country}
+                  {selectedStation.language ? ` · ${selectedStation.language}` : ''} · {selectedStation.kbps} kbps
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -1227,17 +1481,54 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
             </div>
           </div>
 
-          <div className="lg:col-span-7 flex flex-col gap-3">
-            <div className="relative">
-              <Search className="w-4 h-4 text-[var(--dim)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={talkQuery}
-                onChange={(e) => setTalkQuery(e.target.value)}
-                placeholder="Filter 33 Talk-tagged stations by name, city, or country..."
-                className="w-full pl-9 pr-3 py-2 text-sm bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] text-[var(--text)] placeholder:text-[var(--dim)] focus:outline-none focus:border-[var(--accent)]"
-              />
+          <div className="lg:col-span-7 flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-4 h-4 text-[var(--dim)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={talkQuery}
+                  onChange={(e) => setTalkQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSearchLiveRadio();
+                  }}
+                  placeholder={`Filter ${allTalkStations.length} stations by name, city, or language...`}
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] text-[var(--text)] placeholder:text-[var(--dim)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              <select
+                value={talkLanguage}
+                onChange={(e) => setTalkLanguage(e.target.value)}
+                aria-label="Filter talk radio by language"
+                className="px-2.5 py-2 text-xs font-bold bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)] cursor-pointer"
+              >
+                <option value="All">All Languages ({allTalkStations.length})</option>
+                <option value="Asian">All Asian Languages</option>
+                {availableLanguages.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={searchingLiveRadio}
+                onClick={() => void handleSearchLiveRadio()}
+                title="Search live Radio Browser directory for more talk stations"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${searchingLiveRadio ? 'animate-spin' : ''}`} />
+                {searchingLiveRadio ? 'Finding...' : 'Find More Live'}
+              </button>
             </div>
+
+            {liveRadioError && (
+              <div className="text-xs text-[var(--bad)] bg-[var(--surface)] border border-[var(--bad)]/60 rounded-[2px] px-3 py-1.5">
+                {liveRadioError}
+              </div>
+            )}
 
             <audio
               ref={radioPreviewRef}
@@ -1278,7 +1569,8 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                         </span>
                       </div>
                       <div className="text-xs text-[var(--dim)] font-mono-num">
-                        {st.city}, {st.country} ({st.countryCode}) · {st.kbps} kbps · TALK
+                        {st.city}, {st.country}
+                        {st.language ? ` · ${st.language}` : ''} · {st.kbps} kbps
                       </div>
                     </button>
 
@@ -1371,21 +1663,36 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
               </label>
 
               <label className="flex flex-col gap-1 text-xs text-[var(--dim)]">
-                <span className="inline-flex items-center gap-1">
-                  <Volume2 className="w-3.5 h-3.5" /> Audio Output Routing
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1">
+                    <Volume2 className="w-3.5 h-3.5" /> Audio Output Routing
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshDevices()}
+                    className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Refresh
+                  </button>
+                </div>
                 <select
                   value={outputDeviceId}
                   onChange={(e) => onOutputDeviceChange(e.target.value)}
-                  className="px-2.5 py-2 text-xs bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] text-[var(--text)]"
+                  disabled={!supportsOutputRouting && outputDevices.length === 0}
+                  className="px-2.5 py-2 text-xs bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] text-[var(--text)] disabled:opacity-55"
                 >
-                  <option value="">Default Output Device</option>
+                  <option value="">Default System / USB Output</option>
                   {outputDevices.map((dev, i) => (
                     <option key={`${dev.deviceId || 'out'}-${i}`} value={dev.deviceId}>
                       {dev.label || `Audio Output ${i + 1}`}
                     </option>
                   ))}
                 </select>
+                {!supportsOutputRouting && (
+                  <span className="text-[11px] text-[var(--dim)] leading-snug">
+                    This browser routes speaker vs. USB-C audio at the OS level — switch outputs from your phone&apos;s media output menu.
+                  </span>
+                )}
               </label>
             </div>
 
@@ -1424,6 +1731,16 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                 </button>
               )}
 
+              <button
+                type="button"
+                onClick={() => onToggleMicPassthrough?.(selectedInputId || undefined)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer whitespace-nowrap transition-colors"
+                title="Route selected microphone or USB audio device directly into the Tape Deck FX chain"
+              >
+                <Waves className="w-3.5 h-3.5" />
+                Live Passthrough → Deck FX
+              </button>
+
               <label className="inline-flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer">
                 <input
                   type="checkbox"
@@ -1440,6 +1757,95 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
             <p>
               Connect a physical M-VAVE FM-1 over USB to capture its audio output directly onto the Tape Deck or route your processed quote loops back to the device.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: BROWSER / TAB & MIX LIVE RECORDING */}
+      {activeTab === 'capture' && (
+        <div className="p-4 grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] p-4 flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--text)]">
+                  Real-Time Browser &amp; Mixer Recorder
+                </h3>
+                <p className="text-xs text-[var(--dim)] mt-0.5">
+                  Captures lossless stereo PCM directly onto the Tape Deck and saves it locally on your device.
+                </p>
+              </div>
+              {liveRecStatus?.mode && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] text-xs font-mono-num font-bold animate-pulse">
+                  <span className="w-2 h-2 rounded-full bg-current" />
+                  {liveRecStatus.mode === 'tab' ? 'TAB' : 'MIX'} {formatTime(liveRecStatus.elapsedSec)}
+                </span>
+              )}
+            </div>
+
+            <canvas
+              ref={captureMeterCanvasRef}
+              width={600}
+              height={110}
+              className="w-full h-28 rounded-[2px] border border-[var(--outline)] bg-[var(--bg)]"
+            />
+
+            {liveRecStatus?.error && (
+              <div className="text-xs text-[var(--bad)] bg-[var(--bg)] border border-[var(--bad)] rounded-[2px] px-3 py-2">
+                {liveRecStatus.error}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              {liveRecStatus?.mode ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStopLiveRecord?.();
+                    document.getElementById('web-editor')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-[2px] bg-[var(--text)] text-[var(--bg)] hover:opacity-90 cursor-pointer whitespace-nowrap"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  Stop &amp; Load to Tape Deck ({liveRecStatus.elapsedSec.toFixed(1)}s)
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onStartTabRecord?.()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-[2px] bg-[var(--accent)] text-[var(--on-accent)] hover:opacity-90 cursor-pointer whitespace-nowrap"
+                  >
+                    <Monitor className="w-4 h-4" />
+                    REC TAB (Any Tab / YouTube)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStartMixRecord?.()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-[2px] bg-[var(--bg)] border border-[var(--outline)] text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer whitespace-nowrap"
+                  >
+                    <Radio className="w-4 h-4" />
+                    REC MIX (App Mixer Out)
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 bg-[var(--surface)] border border-[var(--outline)] rounded-[2px] p-4 flex flex-col gap-3 text-xs text-[var(--dim)] leading-relaxed">
+            <h4 className="text-sm font-bold text-[var(--text)]">How to Capture Clean Audio</h4>
+            <div>
+              <span className="font-bold text-[var(--text)]">REC TAB (Desktop Chrome / Edge):</span>{' '}
+              Pick the browser tab playing YouTube or any other audio and make sure{' '}
+              <span className="font-bold text-[var(--text)]">&ldquo;Share tab audio&rdquo;</span> is checked.
+              If an embedded preview blocks display capture, open this app in its own standalone browser tab.
+            </div>
+            <div>
+              <span className="font-bold text-[var(--text)]">REC MIX (Desktop &amp; Mobile):</span>{' '}
+              Records everything routed through the 4-channel mixer — Tape Deck, FX, Archive Quotes, and Talk Radio — with zero permission popups.
+            </div>
+            <div>
+              When you stop (or click &ldquo;Stop sharing&rdquo; in Chrome), the audio loads straight onto the Tape Deck (up to 3 minutes) and persists locally for full grain, reverse, FX, and 8 cue pads.
+            </div>
           </div>
         </div>
       )}
