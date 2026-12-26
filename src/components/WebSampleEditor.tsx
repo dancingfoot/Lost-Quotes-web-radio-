@@ -2,17 +2,20 @@ import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, us
 import {
   Download,
   FolderOpen,
+  Headphones,
   Mic,
   Monitor,
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Repeat,
   RotateCcw,
   Scissors,
   SlidersHorizontal,
   Square,
   Upload,
+  Volume2,
   X,
 } from 'lucide-react';
 import { CassetteTapeLoop } from './CassetteTapeLoop';
@@ -95,21 +98,72 @@ interface WebSampleEditorProps extends Partial<LinkSharedProps> {
   onJumpToMic: () => void;
   onJumpToArchive: () => void;
   onLiveRecStatusChange?: (status: LiveRecStatus) => void;
+  inputDevices?: MediaDeviceInfo[];
+  outputDevices?: MediaDeviceInfo[];
+  selectedInputId?: string;
+  onSelectedInputChange?: (deviceId: string) => void;
+  outputDeviceId?: string;
+  onOutputDeviceChange?: (deviceId: string) => void;
+  outputDeviceError?: string;
+  supportsOutputRouting?: boolean;
+  onRefreshDevices?: () => void;
+  onUnlockDevices?: () => void;
 }
 
 type FilterMode = 'off' | 'lowpass' | 'highpass' | 'bandpass';
-type DeckPage = 'SAMPLE' | 'FILTER' | 'DELAY' | 'GRAIN' | 'STRETCH' | 'SL-2' | 'SL-FLT' | 'CUES';
+type DeckPage =
+  | 'SAMPLE'
+  | 'FILTER'
+  | 'DELAY'
+  | 'GRAIN'
+  | 'GLITCH'
+  | 'STRETCH'
+  | 'SL-2'
+  | 'SL-FLT'
+  | 'CUES';
 
 const DECK_PAGES: DeckPage[] = [
   'SAMPLE',
   'FILTER',
   'DELAY',
   'GRAIN',
+  'GLITCH',
   'STRETCH',
   'SL-2',
   'SL-FLT',
   'CUES',
 ];
+
+type GlitchMode = 'stutter' | 'reverse' | 'crush' | 'chaos';
+type GlitchRate = '1/4' | '1/8' | '1/8T' | '1/16' | '1/16T' | '1/32' | '1/64';
+
+const GLITCH_RATES: GlitchRate[] = ['1/4', '1/8', '1/8T', '1/16', '1/16T', '1/32', '1/64'];
+const GLITCH_MODES: { id: GlitchMode; label: string }[] = [
+  { id: 'stutter', label: 'STUTTER' },
+  { id: 'reverse', label: 'REV' },
+  { id: 'crush', label: 'CRUSH' },
+  { id: 'chaos', label: 'CHAOS' },
+];
+
+interface GlitchParams {
+  enabled: boolean;
+  hold: boolean;
+  mode: GlitchMode;
+  rate: GlitchRate;
+  mix: number; // 0..1 dry/wet
+  chaos: number; // 0..1 probability / event frequency
+  grit: number; // 0..1 bitcrush / SR decimation / pitch wobble depth
+}
+
+const DEFAULT_GLITCH: GlitchParams = {
+  enabled: false,
+  hold: false,
+  mode: 'stutter',
+  rate: '1/16',
+  mix: 0.75,
+  chaos: 0.45,
+  grit: 0.25,
+};
 const FILTER_MODES: FilterMode[] = ['off', 'lowpass', 'highpass', 'bandpass'];
 const PS_WINDOWS = [1024, 2048, 4096, 8192] as const;
 
@@ -242,12 +296,24 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       onJumpToMic,
       onJumpToArchive,
       onLiveRecStatusChange,
+      inputDevices = [],
+      outputDevices = [],
+      selectedInputId = '',
+      onSelectedInputChange,
+      outputDeviceId = '',
+      onOutputDeviceChange,
+      outputDeviceError = '',
+      supportsOutputRouting = false,
+      onRefreshDevices,
+      onUnlockDevices,
       linkEnabled = true,
       linkBpm = 120,
       linkBeatEpoch = 0,
     },
     ref
   ) => {
+    const selectedInputIdRef = useRef(selectedInputId);
+    selectedInputIdRef.current = selectedInputId;
     const [viewMode, setViewMode] = useState<'deck' | 'edit'>('deck');
     const [deckPage, setDeckPage] = useState<DeckPage>('SAMPLE');
 
@@ -355,6 +421,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
     const [sl2Params, setSl2Params] = useState<Sl2Params>(() => createDefaultSl2Params('single-2'));
     const [sl2ActiveStep, setSl2ActiveStep] = useState(-1);
     const [psParams, setPsParams] = useState<PaulStretchParams>(DEFAULT_PAULSTRETCH);
+    const [glitchParams, setGlitchParams] = useState<GlitchParams>(DEFAULT_GLITCH);
     const [mixerState, setMixerState] = useState<WebMixerState>(DEFAULT_WEB_MIXER_STATE);
     const mixerStateRef = useRef<WebMixerState>(mixerState);
     mixerStateRef.current = mixerState;
@@ -411,6 +478,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       videoFxGate: GainNode;
       radioFxGate: GainNode;
       liveAnalyser: AnalyserNode;
+      glitchNode: AudioWorkletNode | null;
       psNode: AudioWorkletNode | null;
       sl2Node: AudioWorkletNode | null;
       sl2FallbackGain: GainNode;
@@ -439,13 +507,17 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
     } | null>(null);
     const sl2WorkletLoadedRef = useRef(false);
     const psWorkletLoadedRef = useRef(false);
+    const glitchWorkletLoadedRef = useRef(false);
     const sl2ParamsRef = useRef<Sl2Params>(sl2Params);
     sl2ParamsRef.current = sl2Params;
     const psParamsRef = useRef<PaulStretchParams>(psParams);
     psParamsRef.current = psParams;
+    const glitchParamsRef = useRef<GlitchParams>(glitchParams);
+    glitchParamsRef.current = glitchParams;
     const effectiveBpmRef = useRef(effectiveBpm);
     effectiveBpmRef.current = effectiveBpm;
     const lastEpochRef = useRef(linkBeatEpoch);
+    const lastGlitchEpochRef = useRef(linkBeatEpoch);
     const linkEpochRef = useRef(linkBeatEpoch);
     linkEpochRef.current = linkBeatEpoch;
 
@@ -572,6 +644,29 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       convolver.connect(reverbWet);
       reverbWet.connect(master);
 
+      // Load real-time stereo Glitch FX AudioWorklet
+      let glitchNode: AudioWorkletNode | null = null;
+      try {
+        if (!glitchWorkletLoadedRef.current && ac.audioWorklet) {
+          await ac.audioWorklet.addModule('/emu/glitch_worklet.js');
+          glitchWorkletLoadedRef.current = true;
+        }
+        if (glitchWorkletLoadedRef.current) {
+          glitchNode = new AudioWorkletNode(ac, 'glitch-fx', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+          });
+          glitchNode.port.postMessage({
+            ...glitchParamsRef.current,
+            type: 'glitch',
+            bpm: effectiveBpmRef.current,
+          });
+        }
+      } catch {
+        glitchNode = null;
+      }
+
       // Load real-time stereo PaulStretch / Freeze AudioWorklet
       let psNode: AudioWorkletNode | null = null;
       try {
@@ -625,9 +720,12 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       }
 
       // Parallel CH 1 FX Return:
-      //   preSl2 -> ch1DryGain (regular FX level) -> ch1Fader (mute/solo gate)
+      //   master -> glitchNode -> psNode -> preSl2 -> ch1DryGain (regular FX level) -> ch1Fader
       //   preSl2 -> sl2Node -> ch1Sl2Gain (SL-2 level, gated 0 when disabled) -> ch1Fader
-      const preSl2: AudioNode = psNode ? (master.connect(psNode), psNode) : master;
+      const postGlitch: AudioNode = glitchNode
+        ? (master.connect(glitchNode), glitchNode)
+        : master;
+      const preSl2: AudioNode = psNode ? (postGlitch.connect(psNode), psNode) : postGlitch;
       preSl2.connect(ch1DryGain);
       if (sl2Node) {
         preSl2.connect(sl2Node);
@@ -696,6 +794,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
         videoFxGate,
         radioFxGate,
         liveAnalyser,
+        glitchNode,
         psNode,
         sl2Node,
         sl2FallbackGain,
@@ -777,6 +876,21 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
         });
       }
     }, [psParams]);
+
+    // Push Glitch FX params & Ableton Link BPM/phase directly to AudioWorklet
+    useEffect(() => {
+      const epochChanged = lastGlitchEpochRef.current !== linkBeatEpoch;
+      lastGlitchEpochRef.current = linkBeatEpoch;
+      const node = fxNodesRef.current?.glitchNode;
+      if (node) {
+        node.port.postMessage({
+          ...glitchParams,
+          type: 'glitch',
+          bpm: effectiveBpm,
+          beatReset: epochChanged,
+        });
+      }
+    }, [glitchParams, effectiveBpm, linkBeatEpoch]);
 
     const getMixerAnalysers = useCallback((): MixerMeters => {
       const fx = fxNodesRef.current;
@@ -1736,22 +1850,19 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
       setPassTabOn(false);
     };
 
-    const togglePassMic = async (deviceId?: string) => {
-      if (passMicRef.current.stream) {
-        stopPassMic();
-        return;
-      }
+    const startPassMicStream = async (deviceId?: string) => {
       setPassError('');
       try {
         const { ac, fx } = await ensureFxGraph();
         if (ac.state === 'suspended') {
           await ac.resume();
         }
+        const effId = deviceId !== undefined ? deviceId : selectedInputIdRef.current || undefined;
         const audioConstraint: MediaTrackConstraints = {
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
-          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          ...(effId ? { deviceId: { exact: effId } } : {}),
         };
         const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
         const source = ac.createMediaStreamSource(stream);
@@ -1768,6 +1879,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
         passMicRef.current = { stream, source, gain };
         setPassMicOn(true);
         setPassActive(true);
+        onRefreshDevices?.();
       } catch (err) {
         stopPassMic();
         const name = (err as { name?: string })?.name;
@@ -1778,6 +1890,38 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
         }
       }
     };
+
+    const togglePassMic = async (deviceId?: string) => {
+      if (passMicRef.current.stream) {
+        stopPassMic();
+        return;
+      }
+      await startPassMicStream(deviceId);
+    };
+
+    const handleDeckInputSelect = (nextId: string) => {
+      onSelectedInputChange?.(nextId);
+      if (passMicRef.current.stream) {
+        stopPassMic();
+        void startPassMicStream(nextId || '');
+      }
+    };
+
+    // Quick-match Headphones and USB / FM-1 output buttons for one-tap switching
+    const headphonesOut = outputDevices.find(
+      (d) =>
+        d.deviceId &&
+        d.deviceId !== 'default' &&
+        /headphone|earpod|airpod|buds|headset|external/i.test(d.label)
+    );
+    const usbOut = outputDevices.find(
+      (d) =>
+        d.deviceId &&
+        d.deviceId !== 'default' &&
+        /fm-?1|m-?vave|cuvave|usb|interface|dac|audio device/i.test(d.label)
+    );
+    const hasDeviceLabels =
+      inputDevices.some((d) => Boolean(d.label)) || outputDevices.some((d) => Boolean(d.label));
 
     const togglePassTab = async () => {
       if (passTabRef.current.stream) {
@@ -2708,6 +2852,63 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
           </>
         );
       }
+      if (deckPage === 'GLITCH') {
+        const rIdx = Math.max(0, GLITCH_RATES.indexOf(glitchParams.rate));
+        const maxRIdx = Math.max(1, GLITCH_RATES.length - 1);
+        return (
+          <>
+            <RingKnob
+              label="MIX"
+              valueLabel={`${Math.round(glitchParams.mix * 100)}%`}
+              norm={glitchParams.mix}
+              onChange={(u) =>
+                setGlitchParams((prev) => ({
+                  ...prev,
+                  enabled: true,
+                  mix: Number(u.toFixed(2)),
+                }))
+              }
+            />
+            <RingKnob
+              label="RATE"
+              valueLabel={glitchParams.rate}
+              norm={rIdx / maxRIdx}
+              step={1 / maxRIdx}
+              onChange={(u) =>
+                setGlitchParams((prev) => ({
+                  ...prev,
+                  enabled: true,
+                  rate: GLITCH_RATES[Math.round(u * maxRIdx)] ?? '1/16',
+                }))
+              }
+            />
+            <RingKnob
+              label="CHAOS"
+              valueLabel={`${Math.round(glitchParams.chaos * 100)}%`}
+              norm={glitchParams.chaos}
+              onChange={(u) =>
+                setGlitchParams((prev) => ({
+                  ...prev,
+                  enabled: true,
+                  chaos: Number(u.toFixed(2)),
+                }))
+              }
+            />
+            <RingKnob
+              label="GRIT"
+              valueLabel={`${Math.round(glitchParams.grit * 100)}%`}
+              norm={glitchParams.grit}
+              onChange={(u) =>
+                setGlitchParams((prev) => ({
+                  ...prev,
+                  enabled: true,
+                  grit: Number(u.toFixed(2)),
+                }))
+              }
+            />
+          </>
+        );
+      }
       if (deckPage === 'STRETCH') {
         const stretchSteps = [1, 2, 4, 8, 16, 32, 1000];
         const sIdx = Math.max(
@@ -3410,9 +3611,126 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
                 </div>
               )}
 
-              {passError && (
+              {/* Quick Audio I/O Switcher: IN (Mic/FM-1/USB) & OUT (Headphones / USB-C) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--track)]">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="inline-flex items-center gap-1 text-[9px] font-mono-num font-bold uppercase text-[var(--dim)] shrink-0">
+                    <Mic className="w-3 h-3" /> IN
+                  </span>
+                  <select
+                    value={selectedInputId}
+                    onChange={(e) => handleDeckInputSelect(e.target.value)}
+                    aria-label="Passthrough audio input device"
+                    className="max-w-[165px] px-1.5 py-1 text-[10px] font-mono-num bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="">Default Mic / Input</option>
+                    {inputDevices.map((dev, i) => (
+                      <option key={`${dev.deviceId || 'in'}-${i}`} value={dev.deviceId}>
+                        {dev.label || `Audio Input ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="inline-flex items-center gap-1 text-[9px] font-mono-num font-bold uppercase text-[var(--dim)] shrink-0">
+                    <Volume2 className="w-3 h-3" /> OUT
+                  </span>
+                  {supportsOutputRouting ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onOutputDeviceChange?.('')}
+                        aria-pressed={outputDeviceId === ''}
+                        className={`px-2 py-1 text-[9px] font-mono-num font-bold rounded-[2px] border cursor-pointer whitespace-nowrap ${
+                          outputDeviceId === ''
+                            ? 'bg-[var(--text)] border-[var(--text)] text-[var(--bg)]'
+                            : 'bg-[var(--bg)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                        }`}
+                      >
+                        DEFAULT
+                      </button>
+                      {headphonesOut && (
+                        <button
+                          type="button"
+                          onClick={() => onOutputDeviceChange?.(headphonesOut.deviceId)}
+                          aria-pressed={outputDeviceId === headphonesOut.deviceId}
+                          title={`Route audio to ${headphonesOut.label}`}
+                          className={`inline-flex items-center gap-1 px-2 py-1 text-[9px] font-mono-num font-bold rounded-[2px] border cursor-pointer whitespace-nowrap ${
+                            outputDeviceId === headphonesOut.deviceId
+                              ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                              : 'bg-[var(--bg)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                          }`}
+                        >
+                          <Headphones className="w-3 h-3 shrink-0" />
+                          <span>PHONES</span>
+                        </button>
+                      )}
+                      {usbOut && (
+                        <button
+                          type="button"
+                          onClick={() => onOutputDeviceChange?.(usbOut.deviceId)}
+                          aria-pressed={outputDeviceId === usbOut.deviceId}
+                          title={`Route audio to ${usbOut.label}`}
+                          className={`px-2 py-1 text-[9px] font-mono-num font-bold rounded-[2px] border cursor-pointer whitespace-nowrap ${
+                            outputDeviceId === usbOut.deviceId
+                              ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                              : 'bg-[var(--bg)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                          }`}
+                        >
+                          {/fm-?1/i.test(usbOut.label) ? 'FM-1 USB' : 'USB-C'}
+                        </button>
+                      )}
+                      <select
+                        value={outputDeviceId}
+                        onChange={(e) => onOutputDeviceChange?.(e.target.value)}
+                        aria-label="Audio output device"
+                        className="max-w-[165px] px-1.5 py-1 text-[10px] font-mono-num bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                      >
+                        <option value="">Default System Output</option>
+                        {outputDevices.map((dev, i) => (
+                          <option key={`${dev.deviceId || 'out'}-${i}`} value={dev.deviceId}>
+                            {dev.label || `Audio Output ${i + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  ) : (
+                    <span
+                      title="Mobile browsers control speaker/headphones/USB-C output from your phone's OS audio menu"
+                      className="px-2 py-1 text-[9px] font-mono-num font-bold rounded-[2px] border border-[var(--outline)] bg-[var(--bg)] text-[var(--dim)] whitespace-nowrap"
+                    >
+                      OS AUDIO MENU
+                    </span>
+                  )}
+
+                  {!hasDeviceLabels ? (
+                    <button
+                      type="button"
+                      onClick={() => onUnlockDevices?.()}
+                      title="Grant brief mic permission to reveal USB/FM-1 and headphone device names"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[9px] font-mono-num font-bold rounded-[2px] border border-[var(--accent)]/70 bg-[var(--bg)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5" />
+                      <span>DETECT USB</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onRefreshDevices?.()}
+                      title="Refresh connected audio devices"
+                      aria-label="Refresh connected audio devices"
+                      className="p-1 text-[var(--dim)] hover:text-[var(--accent)] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(passError || outputDeviceError) && (
                 <p className="text-[10px] leading-snug text-[var(--bad)] bg-[var(--bg)] border border-[var(--bad)]/60 rounded-[2px] px-2 py-1">
-                  {passError}
+                  {passError || outputDeviceError}
                 </p>
               )}
             </div>
@@ -3652,7 +3970,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
                         className="py-2 px-0.5 cursor-pointer group"
                       >
                         <span
-                          className={`block w-6 sm:w-8 h-1.5 transition-colors rounded-[2px] ${
+                          className={`block w-5 sm:w-7 h-1.5 transition-colors rounded-[2px] ${
                             active
                               ? 'bg-[var(--accent)]'
                               : 'bg-[var(--track)] group-hover:bg-[var(--dim)]'
@@ -3757,6 +4075,87 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
                 </div>
               </div>
 
+              {/* Quick Glitch FX Toggle Bar */}
+              <div className="bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] p-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void ensureFxGraph();
+                      setGlitchParams((prev) => ({
+                        ...prev,
+                        enabled: !prev.enabled,
+                        hold: prev.enabled ? false : prev.hold,
+                      }));
+                    }}
+                    aria-pressed={glitchParams.enabled}
+                    title="Toggle BPM-synced stereo Glitch FX (stutter, reverse, bitcrush, chaos)"
+                    className={`px-2 py-1 text-[10px] font-bold rounded-[2px] border cursor-pointer transition-colors ${
+                      glitchParams.enabled
+                        ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                        : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    GLITCH {glitchParams.enabled ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void ensureFxGraph();
+                      setGlitchParams((prev) => ({
+                        ...prev,
+                        enabled: !prev.hold ? true : prev.enabled,
+                        hold: !prev.hold,
+                      }));
+                    }}
+                    aria-pressed={glitchParams.hold}
+                    title="Lock and repeat the current beat slice"
+                    className={`px-2 py-1 text-[10px] font-bold rounded-[2px] border cursor-pointer transition-colors ${
+                      glitchParams.hold
+                        ? 'bg-[var(--text)] border-[var(--text)] text-[var(--bg)]'
+                        : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    {glitchParams.hold ? 'STUTTERING' : 'STUTTER'}
+                  </button>
+                  <div className="flex items-center gap-1">
+                    {GLITCH_MODES.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          void ensureFxGraph();
+                          setGlitchParams((prev) => ({
+                            ...prev,
+                            enabled: true,
+                            mode: m.id,
+                          }));
+                        }}
+                        aria-pressed={glitchParams.mode === m.id}
+                        className={`px-1.5 py-0.5 text-[9px] font-bold rounded-[2px] border cursor-pointer transition-colors ${
+                          glitchParams.mode === m.id
+                            ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--on-accent)]'
+                            : 'bg-[var(--surface)] border-[var(--outline)] text-[var(--dim)] hover:text-[var(--text)]'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 text-[10px] font-mono-num text-[var(--dim)]">
+                  <span>{glitchParams.rate}</span>
+                  <span>{effectiveBpm} BPM</span>
+                  <button
+                    type="button"
+                    onClick={() => setDeckPage('GLITCH')}
+                    className="text-[var(--accent)] font-bold hover:underline cursor-pointer"
+                  >
+                    KNOBS
+                  </button>
+                </div>
+              </div>
+
               {/* SL-2 Slicer FX Strip */}
               <div className="bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] p-2.5">
                 <Sl2SlicerPanel
@@ -3775,6 +4174,7 @@ export const WebSampleEditor = React.forwardRef<WebSampleEditorHandle, WebSample
               onChange={setMixerState}
               getAnalysers={getMixerAnalysers}
               ch1Badges={[
+                ...(glitchParams.enabled || glitchParams.hold ? ['GLITCH'] : []),
                 ...(psParams.enabled ? ['PS'] : []),
                 ...(psParams.freeze ? ['FRZ'] : []),
                 ...(sl2Params.enabled ? ['SL-2'] : []),

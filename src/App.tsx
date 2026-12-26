@@ -20,6 +20,10 @@ export default function App() {
   const [fm1Active, setFm1Active] = useState(false);
   const [audioContext, setAudioContext] = useState<AudioContext | null>(null);
   const [outputDeviceId, setOutputDeviceId] = useState('');
+  const [outputDeviceError, setOutputDeviceError] = useState('');
+  const [inputDevices, setInputDevices] = useState<MediaDeviceInfo[]>([]);
+  const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedInputId, setSelectedInputId] = useState('');
   const [sourceTab, setSourceTab] = useState<SourceTab>('quotes');
   const [liveRecStatus, setLiveRecStatus] = useState<LiveRecStatus>({
     mode: null,
@@ -150,6 +154,8 @@ export default function App() {
 
   const outputDeviceIdRef = useRef(outputDeviceId);
   outputDeviceIdRef.current = outputDeviceId;
+  const selectedInputIdRef = useRef(selectedInputId);
+  selectedInputIdRef.current = selectedInputId;
   const supportsOutputRouting =
     typeof AudioContext !== 'undefined' &&
     typeof (AudioContext.prototype as { setSinkId?: unknown }).setSinkId === 'function';
@@ -162,7 +168,8 @@ export default function App() {
         try {
           await sinkAc.setSinkId(outputDeviceIdRef.current);
         } catch {
-          // Device may have been unplugged; fall back to default output
+          setOutputDeviceId('');
+          setOutputDeviceError('Previous output unavailable — switched back to Default.');
         }
       }
       audioCtxRef.current = ac;
@@ -175,16 +182,85 @@ export default function App() {
   };
 
   const handleOutputDeviceChange = async (deviceId: string) => {
-    setOutputDeviceId(deviceId);
+    setOutputDeviceError('');
     const ac = audioCtxRef.current as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
     if (ac && typeof ac.setSinkId === 'function') {
       try {
         await ac.setSinkId(deviceId);
+        setOutputDeviceId(deviceId);
       } catch {
-        // Ignore unsupported sink routing
+        setOutputDeviceError('Could not switch to that output device — try another or Refresh.');
       }
+    } else {
+      setOutputDeviceId(deviceId);
     }
   };
+
+  const refreshAudioDevices = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const ins = list.filter((d) => d.kind === 'audioinput');
+      const outs = list.filter((d) => d.kind === 'audiooutput');
+      setInputDevices(ins);
+      setOutputDevices(outs);
+
+      if (
+        outputDeviceIdRef.current &&
+        outs.length > 0 &&
+        !outs.some((d) => d.deviceId === outputDeviceIdRef.current)
+      ) {
+        setOutputDeviceId('');
+        setOutputDeviceError('Selected USB/audio output disconnected — switched back to Default.');
+        const ac = audioCtxRef.current as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+        if (ac && typeof ac.setSinkId === 'function') {
+          try {
+            await ac.setSinkId('');
+          } catch {
+            // Ignore fallback error
+          }
+        }
+      }
+
+      if (
+        selectedInputIdRef.current &&
+        ins.length > 0 &&
+        !ins.some((d) => d.deviceId === selectedInputIdRef.current)
+      ) {
+        setSelectedInputId('');
+      }
+    } catch {
+      // Browser may block enumerateDevices until permission is granted
+    }
+  }, []);
+
+  const unlockAndRefreshDevices = useCallback(async () => {
+    setOutputDeviceError('');
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      await refreshAudioDevices();
+      return;
+    }
+    try {
+      const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      tmp.getTracks().forEach((t) => t.stop());
+    } catch {
+      // Still enumerate whatever labels are available
+    }
+    await refreshAudioDevices();
+  }, [refreshAudioDevices]);
+
+  useEffect(() => {
+    void refreshAudioDevices();
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!md?.addEventListener) return;
+    const onDeviceChange = () => {
+      void refreshAudioDevices();
+    };
+    md.addEventListener('devicechange', onDeviceChange);
+    return () => {
+      md.removeEventListener('devicechange', onDeviceChange);
+    };
+  }, [refreshAudioDevices]);
 
   const liveMediaRefs = useRef<{
     video: { el: HTMLMediaElement | null; label: string };
@@ -341,6 +417,16 @@ export default function App() {
             onJumpToMic={() => jumpToSourceTab('input')}
             onJumpToArchive={() => jumpToSourceTab('quotes')}
             onLiveRecStatusChange={handleLiveRecStatusChange}
+            inputDevices={inputDevices}
+            outputDevices={outputDevices}
+            selectedInputId={selectedInputId}
+            onSelectedInputChange={setSelectedInputId}
+            outputDeviceId={outputDeviceId}
+            onOutputDeviceChange={(id) => void handleOutputDeviceChange(id)}
+            outputDeviceError={outputDeviceError}
+            supportsOutputRouting={supportsOutputRouting}
+            onRefreshDevices={() => void refreshAudioDevices()}
+            onUnlockDevices={() => void unlockAndRefreshDevices()}
             {...linkShared}
           />
         </section>
@@ -397,9 +483,16 @@ export default function App() {
           }}
           audioContext={audioContext}
           ensureAudioContext={ensureAudioContext}
+          inputDevices={inputDevices}
+          outputDevices={outputDevices}
+          selectedInputId={selectedInputId}
+          onSelectedInputChange={setSelectedInputId}
           outputDeviceId={outputDeviceId}
           onOutputDeviceChange={(id) => void handleOutputDeviceChange(id)}
+          outputDeviceError={outputDeviceError}
           supportsOutputRouting={supportsOutputRouting}
+          onRefreshDevices={() => void refreshAudioDevices()}
+          onUnlockDevices={() => void unlockAndRefreshDevices()}
           onLiveMediaElementChange={handleLiveMediaElementChange}
           liveRecStatus={liveRecStatus}
           onStartMixRecord={() => {

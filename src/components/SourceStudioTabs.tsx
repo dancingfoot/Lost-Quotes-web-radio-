@@ -45,7 +45,14 @@ interface SourceStudioTabsProps {
   ensureAudioContext: () => Promise<AudioContext>;
   outputDeviceId: string;
   onOutputDeviceChange: (deviceId: string) => void;
+  outputDeviceError?: string;
   supportsOutputRouting?: boolean;
+  inputDevices?: MediaDeviceInfo[];
+  outputDevices?: MediaDeviceInfo[];
+  selectedInputId?: string;
+  onSelectedInputChange?: (deviceId: string) => void;
+  onRefreshDevices?: () => void;
+  onUnlockDevices?: () => void;
   onLiveMediaElementChange?: (
     kind: 'video' | 'radio',
     el: HTMLMediaElement | null,
@@ -97,7 +104,14 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   ensureAudioContext,
   outputDeviceId,
   onOutputDeviceChange,
+  outputDeviceError = '',
   supportsOutputRouting = false,
+  inputDevices = [],
+  outputDevices = [],
+  selectedInputId = '',
+  onSelectedInputChange,
+  onRefreshDevices,
+  onUnlockDevices,
   onLiveMediaElementChange,
   liveRecStatus,
   onStartMixRecord,
@@ -626,10 +640,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
     onLiveMediaElementChange?.('radio', el, `${selectedStation.title} (${selectedStation.city})`, false);
   }, [activeTab, selectedStation.id, selectedStation.title, selectedStation.city]);
 
-  // --- Tab 3: USB & Audio Input ---
-  const [inputDevices, setInputDevices] = useState<MediaDeviceInfo[]>([]);
-  const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedInputId, setSelectedInputId] = useState<string>('');
+  // --- Tab 3: USB & Audio Input (device lists lifted to App for live devicechange sync) ---
   const [inputActive, setInputActive] = useState(false);
   const [monitorInput, setMonitorInput] = useState(false);
   const [recordingInput, setRecordingInput] = useState(false);
@@ -646,19 +657,8 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
   const isRecordingRef = useRef(false);
 
   const refreshDevices = async () => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
-    try {
-      const list = await navigator.mediaDevices.enumerateDevices();
-      setInputDevices(list.filter((d) => d.kind === 'audioinput'));
-      setOutputDevices(list.filter((d) => d.kind === 'audiooutput'));
-    } catch {
-      // Ignore before permission
-    }
+    onRefreshDevices?.();
   };
-
-  useEffect(() => {
-    void refreshDevices();
-  }, []);
 
   const stopAudioInput = () => {
     isRecordingRef.current = false;
@@ -1650,7 +1650,7 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                 <span>Input Interface</span>
                 <select
                   value={selectedInputId}
-                  onChange={(e) => setSelectedInputId(e.target.value)}
+                  onChange={(e) => onSelectedInputChange?.(e.target.value)}
                   className="px-2.5 py-2 text-xs bg-[var(--bg)] border border-[var(--outline)] rounded-[2px] text-[var(--text)]"
                 >
                   <option value="">Default System / USB Input</option>
@@ -1667,13 +1667,23 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                   <span className="inline-flex items-center gap-1">
                     <Volume2 className="w-3.5 h-3.5" /> Audio Output Routing
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void refreshDevices()}
-                    className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--accent)] hover:underline cursor-pointer"
-                  >
-                    <RefreshCw className="w-3 h-3" /> Refresh
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUnlockDevices?.()}
+                      title="Unlock real USB/FM-1 and headphone device names"
+                      className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      Detect USB
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void refreshDevices()}
+                      className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--dim)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Refresh
+                    </button>
+                  </div>
                 </div>
                 <select
                   value={outputDeviceId}
@@ -1688,9 +1698,14 @@ export const SourceStudioTabs: React.FC<SourceStudioTabsProps> = ({
                     </option>
                   ))}
                 </select>
+                {outputDeviceError && (
+                  <span className="text-[11px] text-[var(--bad)] leading-snug">
+                    {outputDeviceError}
+                  </span>
+                )}
                 {!supportsOutputRouting && (
                   <span className="text-[11px] text-[var(--dim)] leading-snug">
-                    This browser routes speaker vs. USB-C audio at the OS level — switch outputs from your phone&apos;s media output menu.
+                    This browser routes speaker / headphones / USB-C audio at the OS level — switch outputs from your phone&apos;s media output menu.
                   </span>
                 )}
               </label>
